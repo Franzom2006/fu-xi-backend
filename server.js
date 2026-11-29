@@ -1,0 +1,1908 @@
+// 期末复习网站 - 云端后端 (Render 免费版)
+// Node.js + Express + PostgreSQL
+// 设计：公共库只读共享；个人数据按 user_key 隔离；个人 -> 公共的写入一律拒绝。
+// 身份：v1 简单方案，用户首次使用时取昵称，服务端发一个 user_key（UUID），
+//       浏览器把 key 存在 localStorage，每次请求带 X-User-Key 头。不做密码系统。
+// 免费版限制（Render 官方文档）：Web 服务 15 分钟无流量休眠，唤醒约 1 分钟；
+// 免费 PostgreSQL 创建后 30 天过期，过期后 14 天宽限期可升级，之后删库删数据。
+// 所以必须定期用 GET /api/me/export 导出备份。
+'use strict';
+
+const express = require('express');
+const cors = require('cors');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { Pool } = require('pg');
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+// ---------------- 公共库（只读，启动时从 data/ 载入） ----------------
+function normalizeSubject(s) {
+  const chapters = (s.chapters || []).map((c) => ({
+    id: c.id,
+    number: c.number,
+    title: c.title,
+    source: c.source || '',
+    key_points: c.key_points || [],
+    questions: (c.questions || []).map((q) => ({
+      id: q.id,
+      type: q.type || 'choice',
+      stem: q.stem,
+      options: q.options || [],
+      answer: q.answer,
+      explanation: q.explanation || '',
+      source: q.source || '',
+    })),
+  }));
+  return {
+    id: s.id,
+    name: s.name || s.title || s.id, // 注意：解剖学用的是 title 键
+    exam_date: s.exam_date || null,
+    textbook: s.textbook || s.source_note || '',
+    chapters,
+    chapter_count: chapters.length,
+    question_count: chapters.reduce((n, c) => n + c.questions.length, 0),
+    key_point_count: chapters.reduce((n, c) => n + c.key_points.length, 0),
+  };
+}
+
+function loadLibrary() {
+  const subjects = [];
+  for (const f of ['ziliao-ku.json', 'gong-gong-ku.json']) {
+    const p = path.join(__dirname, 'data', f);
+    if (!fs.existsSync(p)) {
+      console.warn('[library] missing file:', p);
+      continue;
+    }
+    const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+    for (const s of d.subjects || []) subjects.push(normalizeSubject(s));
+  }
+  return subjects;
+}
+
+const LIBRARY = loadLibrary();
+const LIB_BY_ID = Object.fromEntries(LIBRARY.map((s) => [s.id, s]));
+console.log(
+  `[library] ${LIBRARY.length} subjects, ` +
+    `${LIBRARY.reduce((n, s) => n + s.question_count, 0)} questions, ` +
+    `${LIBRARY.reduce((n, s) => n + s.key_point_count, 0)} key points`
+);
+
+// ---------------- 数据库 ----------------
+function createPool() {
+  // 本地测试用：USE_PG_MEM=1 时用内存数据库（不连真实 Postgres）
+  if (!process.env.DATABASE_URL && process.env.USE_PG_MEM === '1') {
+    const { newDb } = require('pg-mem');
+    const db = newDb();
+    const { Pool: MemPool } = db.adapters.createPg();
+    return new MemPool();
+  }
+  if (!process.env.DATABASE_URL) return null;
+  return new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: { rejectUnauthorized: false }, // Render Postgres 需要 SSL
+  });
+}
+
+const pool = createPool();
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  user_key TEXT PRIMARY KEY,
+  nickname TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS progress (
+  user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  subject_id TEXT NOT NULL,
+  chapter_id TEXT NOT NULL,
+  done BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_key, subject_id, chapter_id)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+  id SERIAL PRIMARY KEY,
+  user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  question_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  selected INT,
+  correct BOOLEAN NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS wrong (
+  user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  question_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_key, question_id)
+);
+CREATE TABLE IF NOT EXISTS materials (
+  id SERIAL PRIMARY KEY,
+  user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'note',
+  content TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS settings (
+  user_key TEXT PRIMARY KEY REFERENCES users(user_key) ON DELETE CASCADE,
+  data JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_key, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_materials_user ON materials(user_key, created_at DESC);
+CREATE TABLE IF NOT EXISTS chaoxing_sessions (
+  user_key TEXT PRIMARY KEY REFERENCES users(user_key) ON DELETE CASCADE,
+  cookies JSONB NOT NULL DEFAULT '{}'::jsonb,
+  qr_uuid TEXT,
+  qr_enc TEXT,
+  qr_created_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`;
+
+let dbReady = false;
+async function initDb() {
+  if (!pool) {
+    console.warn('[db] DATABASE_URL not set; /api/me/* will return 503, library stays available');
+    return;
+  }
+  await pool.query(SCHEMA);
+  dbReady = true;
+  console.log('[db] schema ready');
+}
+
+function needDb(req, res, next) {
+  if (!pool || !dbReady) {
+    return res.status(503).json({
+      error: 'database_not_configured',
+      message: '后端数据库未配置，数据暂只保存在本机浏览器（localStorage），恢复后可再同步。',
+    });
+  }
+  next();
+}
+
+async function requireUser(req, res, next) {
+  const key = req.header('X-User-Key');
+  if (!key) {
+    return res.status(401).json({ error: 'missing_user_key', message: '缺少 X-User-Key 请求头，请先注册/取昵称。' });
+  }
+  try {
+    const r = await pool.query('SELECT user_key, nickname, created_at FROM users WHERE user_key = $1', [key]);
+    if (r.rows.length === 0) {
+      return res.status(401).json({ error: 'unknown_user_key', message: '未知的用户 key，请重新注册。' });
+    }
+    req.userKey = key;
+    req.nickname = r.rows[0].nickname;
+    next();
+  } catch (e) {
+    next(e);
+  }
+}
+
+// ---------------- 工具 ----------------
+function isValidId(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 128;
+}
+function asyncHandler(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+// ---------------- 根 / 健康检查 ----------------
+app.get('/', (req, res) => {
+  res.type('html').send(
+    '<!doctype html><meta charset="utf-8"><title>期末复习后端</title>' +
+      '<h1>期末复习网站 · 云端后端</h1>' +
+      '<p>状态：运行中。数据库：' + (dbReady ? '已连接' : '未配置（个人数据暂只存浏览器）') + '</p>' +
+      '<ul><li>健康检查：<a href="/health">/health</a></li>' +
+      '<li>公共库（只读）：<a href="/api/library">/api/library</a></li>' +
+      '<li>备份导出：登录后 GET /api/me/export</li></ul>' +
+      '<p>免费版限制：Web 服务 15 分钟无流量会休眠（唤醒约 1 分钟）；免费数据库创建后 30 天过期，过期后 14 天内可升级，之后删除数据。请定期导出备份。</p>'
+  );
+});
+
+app.get('/health', (req, res) => {
+  res.json({ ok: true, db: dbReady ? 'connected' : 'not_configured', time: new Date().toISOString() });
+});
+
+// ---------------- 公共库（只读） ----------------
+app.get('/api/library', (req, res) => {
+  res.json({
+    subjects: LIBRARY.map((s) => ({
+      id: s.id,
+      name: s.name,
+      exam_date: s.exam_date,
+      textbook: s.textbook,
+      chapter_count: s.chapter_count,
+      question_count: s.question_count,
+      key_point_count: s.key_point_count,
+    })),
+  });
+});
+
+app.get('/api/library/:subjectId', (req, res) => {
+  const s = LIB_BY_ID[req.params.subjectId];
+  if (!s) return res.status(404).json({ error: 'subject_not_found' });
+  res.json(s);
+});
+
+// 公共库一律拒绝写入（个人 -> 公共也不行，防止污染）
+app.all(['/api/library', '/api/library/*', '/api/public', '/api/public/*'], (req, res) => {
+  if (req.method === 'GET') return res.status(404).json({ error: 'not_found' });
+  res.status(403).json({
+    error: 'read_only',
+    message: '公共库只读，个人数据不能写入公共库（防止污染）。个人资料请用 /api/me/materials。',
+  });
+});
+
+// ---------------- 注册（取昵称，发 user_key） ----------------
+app.post(
+  '/api/users',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const nickname = typeof req.body.nickname === 'string' ? req.body.nickname.trim() : '';
+    if (!nickname || nickname.length > 50) {
+      return res.status(400).json({ error: 'bad_nickname', message: '昵称不能为空，最多 50 字。' });
+    }
+    const userKey = crypto.randomUUID();
+    await pool.query('INSERT INTO users(user_key, nickname) VALUES($1, $2)', [userKey, nickname]);
+    res.status(201).json({ user_key: userKey, nickname });
+  })
+);
+
+// ---------------- 个人数据（需 X-User-Key） ----------------
+app.use('/api/me', needDb, requireUser);
+
+app.get(
+  '/api/me',
+  asyncHandler(async (req, res) => {
+    const [p, a, w, m] = await Promise.all([
+      pool.query('SELECT count(*)::int AS n FROM progress WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT count(*)::int AS n FROM attempts WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT count(*)::int AS n FROM wrong WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT count(*)::int AS n FROM materials WHERE user_key=$1', [req.userKey]),
+    ]);
+    res.json({
+      user_key: req.userKey,
+      nickname: req.nickname,
+      counts: { progress: p.rows[0].n, attempts: a.rows[0].n, wrong: w.rows[0].n, materials: m.rows[0].n },
+    });
+  })
+);
+
+// 复习计划打钩 / 进度
+app.get(
+  '/api/me/progress',
+  asyncHandler(async (req, res) => {
+    const r = await pool.query(
+      'SELECT subject_id, chapter_id, done, updated_at FROM progress WHERE user_key=$1 ORDER BY updated_at DESC',
+      [req.userKey]
+    );
+    res.json({ progress: r.rows });
+  })
+);
+
+app.put(
+  '/api/me/progress',
+  asyncHandler(async (req, res) => {
+    const items = Array.isArray(req.body.items) ? req.body.items : [];
+    if (items.length > 200) return res.status(400).json({ error: 'too_many', message: '一次最多 200 条。' });
+    for (const it of items) {
+      if (!isValidId(it.subject_id) || !isValidId(it.chapter_id) || typeof it.done !== 'boolean') {
+        return res.status(400).json({ error: 'bad_item', message: 'progress 条目格式不对：{subject_id, chapter_id, done:boolean}。' });
+      }
+    }
+    for (const it of items) {
+      await pool.query(
+        `INSERT INTO progress(user_key, subject_id, chapter_id, done, updated_at)
+         VALUES($1,$2,$3,$4,now())
+         ON CONFLICT (user_key, subject_id, chapter_id)
+         DO UPDATE SET done=EXCLUDED.done, updated_at=now()`,
+        [req.userKey, it.subject_id, it.chapter_id, it.done]
+      );
+    }
+    res.json({ ok: true, updated: items.length });
+  })
+);
+
+// 刷题记录
+app.post(
+  '/api/me/attempts',
+  asyncHandler(async (req, res) => {
+    const { question_id, subject_id, selected, correct } = req.body;
+    if (!isValidId(question_id) || !isValidId(subject_id) || typeof correct !== 'boolean') {
+      return res.status(400).json({ error: 'bad_attempt', message: '需要 question_id、subject_id、correct。' });
+    }
+    const r = await pool.query(
+      'INSERT INTO attempts(user_key, question_id, subject_id, selected, correct) VALUES($1,$2,$3,$4,$5) RETURNING id',
+      [req.userKey, question_id, subject_id, typeof selected === 'number' ? selected : null, correct]
+    );
+    // 答错自动进错题本
+    if (!correct) {
+      await pool.query(
+        'INSERT INTO wrong(user_key, question_id, subject_id) VALUES($1,$2,$3) ON CONFLICT (user_key, question_id) DO NOTHING',
+        [req.userKey, question_id, subject_id]
+      );
+    }
+    res.status(201).json({ ok: true, id: r.rows[0].id });
+  })
+);
+
+app.get(
+  '/api/me/attempts',
+  asyncHandler(async (req, res) => {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+    const r = await pool.query(
+      'SELECT id, question_id, subject_id, selected, correct, created_at FROM attempts WHERE user_key=$1 ORDER BY created_at DESC LIMIT $2',
+      [req.userKey, limit]
+    );
+    res.json({ attempts: r.rows });
+  })
+);
+
+// 错题本
+app.get(
+  '/api/me/wrong',
+  asyncHandler(async (req, res) => {
+    const r = await pool.query(
+      'SELECT question_id, subject_id, added_at FROM wrong WHERE user_key=$1 ORDER BY added_at DESC',
+      [req.userKey]
+    );
+    res.json({ wrong: r.rows });
+  })
+);
+
+app.post(
+  '/api/me/wrong',
+  asyncHandler(async (req, res) => {
+    const { question_id, subject_id } = req.body;
+    if (!isValidId(question_id) || !isValidId(subject_id)) {
+      return res.status(400).json({ error: 'bad_wrong', message: '需要 question_id、subject_id。' });
+    }
+    await pool.query(
+      'INSERT INTO wrong(user_key, question_id, subject_id) VALUES($1,$2,$3) ON CONFLICT (user_key, question_id) DO NOTHING',
+      [req.userKey, question_id, subject_id]
+    );
+    res.status(201).json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/me/wrong/:questionId',
+  asyncHandler(async (req, res) => {
+    await pool.query('DELETE FROM wrong WHERE user_key=$1 AND question_id=$2', [req.userKey, req.params.questionId]);
+    res.json({ ok: true });
+  })
+);
+
+// 上传的资料（只进个人库）
+app.get(
+  '/api/me/materials',
+  asyncHandler(async (req, res) => {
+    const full = req.query.full === '1';
+    const r = await pool.query(
+      'SELECT id, title, kind, content, created_at FROM materials WHERE user_key=$1 ORDER BY created_at DESC',
+      [req.userKey]
+    );
+    // 预览截断在 JS 里做（不在 SQL 里用 left()，兼容性更好）
+    const materials = r.rows.map((row) =>
+      full ? row : { id: row.id, title: row.title, kind: row.kind, created_at: row.created_at, content_preview: (row.content || '').slice(0, 200) }
+    );
+    res.json({ materials });
+  })
+);
+
+app.get(
+  '/api/me/materials/:id',
+  asyncHandler(async (req, res) => {
+    const r = await pool.query('SELECT id, title, kind, content, created_at FROM materials WHERE user_key=$1 AND id=$2', [
+      req.userKey,
+      req.params.id,
+    ]);
+    if (r.rows.length === 0) return res.status(404).json({ error: 'material_not_found' });
+    res.json(r.rows[0]);
+  })
+);
+
+app.post(
+  '/api/me/materials',
+  asyncHandler(async (req, res) => {
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    const kind = typeof req.body.kind === 'string' ? req.body.kind.trim() : 'note';
+    const content = typeof req.body.content === 'string' ? req.body.content : '';
+    if (!title || title.length > 200) return res.status(400).json({ error: 'bad_title', message: '标题不能为空，最多 200 字。' });
+    if (content.length > 500000) return res.status(400).json({ error: 'too_large', message: '单篇资料最多 50 万字。' });
+    const r = await pool.query(
+      'INSERT INTO materials(user_key, title, kind, content) VALUES($1,$2,$3,$4) RETURNING id',
+      [req.userKey, title, kind, content]
+    );
+    res.status(201).json({ ok: true, id: r.rows[0].id });
+  })
+);
+
+app.delete(
+  '/api/me/materials/:id',
+  asyncHandler(async (req, res) => {
+    await pool.query('DELETE FROM materials WHERE user_key=$1 AND id=$2', [req.userKey, req.params.id]);
+    res.json({ ok: true });
+  })
+);
+
+// 设置（复习计划配置等）
+app.get(
+  '/api/me/settings',
+  asyncHandler(async (req, res) => {
+    const r = await pool.query('SELECT data FROM settings WHERE user_key=$1', [req.userKey]);
+    res.json({ settings: r.rows.length ? r.rows[0].data : {} });
+  })
+);
+
+app.put(
+  '/api/me/settings',
+  asyncHandler(async (req, res) => {
+    const data = req.body && typeof req.body === 'object' ? req.body : {};
+    await pool.query(
+      `INSERT INTO settings(user_key, data, updated_at) VALUES($1,$2,now())
+       ON CONFLICT (user_key) DO UPDATE SET data=EXCLUDED.data, updated_at=now()`,
+      [req.userKey, JSON.stringify(data)]
+    );
+    res.json({ ok: true });
+  })
+);
+
+// 一键导出 / 备份（全部个人数据打包成 JSON 下载）
+app.get(
+  '/api/me/export',
+  asyncHandler(async (req, res) => {
+    const [u, p, a, w, m, s] = await Promise.all([
+      pool.query('SELECT user_key, nickname, created_at FROM users WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT subject_id, chapter_id, done, updated_at FROM progress WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT question_id, subject_id, selected, correct, created_at FROM attempts WHERE user_key=$1 ORDER BY created_at', [req.userKey]),
+      pool.query('SELECT question_id, subject_id, added_at FROM wrong WHERE user_key=$1', [req.userKey]),
+      pool.query('SELECT id, title, kind, content, created_at FROM materials WHERE user_key=$1 ORDER BY created_at', [req.userKey]),
+      pool.query('SELECT data FROM settings WHERE user_key=$1', [req.userKey]),
+    ]);
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Disposition', `attachment; filename="fu-xi-backup-${stamp}.json"`);
+    res.json({
+      app: 'fu-xi-backend',
+      version: 1,
+      exported_at: new Date().toISOString(),
+      user: u.rows[0],
+      progress: p.rows,
+      attempts: a.rows,
+      wrong: w.rows,
+      materials: m.rows,
+      settings: s.rows.length ? s.rows[0].data : {},
+    });
+  })
+);
+
+// 导入恢复（用导出的 JSON 恢复到本账号，会先清空现有个人数据）
+app.post(
+  '/api/me/import',
+  asyncHandler(async (req, res) => {
+    const d = req.body || {};
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM progress WHERE user_key=$1', [req.userKey]);
+      await client.query('DELETE FROM attempts WHERE user_key=$1', [req.userKey]);
+      await client.query('DELETE FROM wrong WHERE user_key=$1', [req.userKey]);
+      await client.query('DELETE FROM materials WHERE user_key=$1', [req.userKey]);
+      await client.query('DELETE FROM settings WHERE user_key=$1', [req.userKey]);
+      for (const it of Array.isArray(d.progress) ? d.progress : []) {
+        await client.query(
+          'INSERT INTO progress(user_key, subject_id, chapter_id, done) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',
+          [req.userKey, it.subject_id, it.chapter_id, !!it.done]
+        );
+      }
+      for (const it of Array.isArray(d.attempts) ? d.attempts : []) {
+        await client.query(
+          'INSERT INTO attempts(user_key, question_id, subject_id, selected, correct) VALUES($1,$2,$3,$4,$5)',
+          [req.userKey, it.question_id, it.subject_id, typeof it.selected === 'number' ? it.selected : null, !!it.correct]
+        );
+      }
+      for (const it of Array.isArray(d.wrong) ? d.wrong : []) {
+        await client.query(
+          'INSERT INTO wrong(user_key, question_id, subject_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+          [req.userKey, it.question_id, it.subject_id]
+        );
+      }
+      for (const it of Array.isArray(d.materials) ? d.materials : []) {
+        await client.query('INSERT INTO materials(user_key, title, kind, content) VALUES($1,$2,$3,$4)', [
+          req.userKey,
+          it.title || '未命名',
+          it.kind || 'note',
+          it.content || '',
+        ]);
+      }
+      if (d.settings && typeof d.settings === 'object') {
+        await client.query('INSERT INTO settings(user_key, data) VALUES($1,$2) ON CONFLICT (user_key) DO UPDATE SET data=EXCLUDED.data', [
+          req.userKey,
+          JSON.stringify(d.settings),
+        ]);
+      }
+      await client.query('COMMIT');
+      res.json({ ok: true });
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  })
+);
+
+// ---------------- AI 出题（Qwen） ----------------
+// POST /api/ai/questions {subject_id, chapter_id, count, focus, api_key}
+// Key 由用户在页面上填、存在自己浏览器里，随请求发来；后端只当次使用、不存 Key，不用环境变量。
+// 没有 Key 直接报 503，不假装成功；上游失败报 502。
+const QWEN_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions';
+
+function parseAiQuestions(text) {
+  if (!text) return [];
+  let s = String(text);
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) s = fenced[1];
+  const start = s.indexOf('[');
+  const end = s.lastIndexOf(']');
+  if (start < 0 || end <= start) return [];
+  let arr;
+  try {
+    arr = JSON.parse(s.slice(start, end + 1));
+  } catch (e) {
+    return [];
+  }
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const it of arr) {
+    if (!it || typeof it.stem !== 'string' || !Array.isArray(it.options)) continue;
+    const options = it.options.map((o) => String(o)).filter((o) => o.length > 0);
+    if (options.length < 2 || options.length > 6) continue;
+    let ans = it.answer;
+    if (typeof ans === 'string') {
+      const t = ans.trim().toUpperCase();
+      if (/^[A-F]$/.test(t)) ans = t.charCodeAt(0) - 65;
+      else ans = parseInt(t, 10);
+    }
+    if (typeof ans !== 'number' || ans < 0 || ans >= options.length) continue;
+    if (!it.stem.trim()) continue;
+    out.push({
+      stem: it.stem.trim(),
+      options,
+      answer: ans,
+      explanation: typeof it.explanation === 'string' ? it.explanation.trim() : '',
+    });
+  }
+  return out;
+}
+
+app.post(
+  '/api/ai/questions',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    // Key 只认请求里带的（用户在页面上填的自己的 Key）；后端不存 Key，也不用环境变量
+    const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+    if (!apiKey) {
+      return res.status(400).json({
+        error: 'qwen_key_missing',
+        message: '还没填千问 API Key。请在设置页或 AI 出题页的「千问 API Key」里填入你的 Key（旁边有「如何获取 API Key」教程链接），填好就能出题。',
+      });
+    }
+    const subjectId = typeof body.subject_id === 'string' ? body.subject_id : '';
+    const chapterId = typeof body.chapter_id === 'string' ? body.chapter_id : '';
+    const count = Math.min(Math.max(parseInt(body.count, 10) || 5, 1), 10);
+    const focus = typeof body.focus === 'string' ? body.focus.trim().slice(0, 200) : '';
+    const subject = subjectId ? LIB_BY_ID[subjectId] : null;
+    const chapter = subject && chapterId ? subject.chapters.find((c) => c.id === chapterId) : null;
+    const subjectName = subject ? subject.name : subjectId || '该科目';
+    const chapterTitle = chapter ? chapter.title : '';
+    const kps = chapter
+      ? chapter.key_points.map((kp) => (kp && typeof kp === 'object' ? kp.text : String(kp))).slice(0, 12)
+      : [];
+    const scope = kps.length ? '\n本章知识点范围：\n' + kps.map((k, i) => i + 1 + '. ' + k).join('\n') : '';
+    const prompt =
+      '你是大学医学/通识课程的出题老师，按人卫教材口径出题。' +
+      '请为《' + subjectName + '》' + (chapterTitle ? '第' + chapterTitle + '章' : '') + '出 ' + count + ' 道单项选择题。' +
+      (focus ? '出题聚焦：' + focus + '。' : '') + scope +
+      '\n要求：每道题 4 个选项，有且只有一个正确答案；题干清晰、选项之间有区分度；每道题附一句话解析（讲清为什么选这个）。' +
+      '\n只返回一个 JSON 数组，不要任何其他文字，不要用代码块包裹。数组每项格式：{"stem": "题干", "options": ["A", "B", "C", "D"], "answer": 0, "explanation": "解析"}，其中 answer 是正确选项的下标（0-3）。';
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 90000);
+    let r;
+    try {
+      r = await fetch(QWEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+        body: JSON.stringify({
+          model: 'qwen-turbo',
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.7,
+          max_tokens: 4000,
+        }),
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      clearTimeout(to);
+      return res.status(502).json({ error: 'ai_upstream_error', message: '调用 Qwen 失败（网络/超时）：' + (e && e.message ? e.message : '未知错误') });
+    }
+    clearTimeout(to);
+    if (!r.ok) {
+      const t = await r.text().catch(() => '');
+      return res.status(502).json({ error: 'ai_upstream_error', message: 'Qwen 返回 HTTP ' + r.status + '：' + t.slice(0, 300) });
+    }
+    let data;
+    try {
+      data = await r.json();
+    } catch (e) {
+      return res.status(502).json({ error: 'ai_bad_response', message: 'Qwen 返回的内容不是合法 JSON。' });
+    }
+    const content = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+    const questions = parseAiQuestions(content);
+    if (!questions.length) {
+      return res.status(502).json({ error: 'ai_bad_response', message: 'Qwen 返回的内容无法解析为题目，请重试。' });
+    }
+    const stamp = Date.now().toString(36);
+    const out = questions.slice(0, count).map((q, i) => ({
+      id: 'ai-' + (subjectId || 'gen') + '-' + (chapterId || 'all') + '-' + stamp + '-' + i,
+      type: 'choice',
+      stem: q.stem,
+      options: q.options,
+      answer: q.answer,
+      explanation: q.explanation || '',
+      source: 'AI出题',
+    }));
+    res.json({ questions: out, source: 'ai', subject_id: subjectId || null, chapter_id: chapterId || null, model: 'qwen-turbo' });
+  })
+);
+
+// ---------------- 输科目自动搜集 + AI 旁问 ----------------
+// 搜集顺序（与站内版一致）：先查个人库（本账号自加学科），再查公共库（内置 8 科），
+// 都没有才联网搜集（中文维基百科，免费、无 Key），整理后由页面写进自加学科（随账号同步）。
+// 整理分两种：填了千问 Key 就用千问整理成知识点 + 选择题；没填 Key 就用规则整理
+// （章节拆知识点 + 完形填空式选择题），返回里标明 organized_by，页面会提示填 Key 可出更好的题。
+// 粘贴资料整理：同一套整理逻辑，来源是用户自己粘贴的文字。
+// Key 只认请求里带的（用户在页面上填的自己的 Key）；后端只当次使用、不存 Key，不用环境变量。
+const WIKI_API = 'https://zh.wikipedia.org/w/api.php';
+// 描述性 UA（维基 API 规范要求）：不要用假冒的浏览器 UA，数据中心 IP 更容易被限流
+const WIKI_UA = 'FuXi-Review-Site/1.0 (study site; Node.js) (+https://fu-xi-backend.onrender.com)';
+const WIKI_ARTICLE = 'https://zh.wikipedia.org/wiki/';
+
+// 千问通用调用（新接口共用；/api/ai/questions 保持原样不动）
+async function callQwen(apiKey, messages, opts) {
+  opts = opts || {};
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), opts.timeout || 60000);
+  let r;
+  try {
+    r = await fetch(QWEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+      body: JSON.stringify({
+        model: opts.model || 'qwen-turbo',
+        messages,
+        temperature: opts.temperature != null ? opts.temperature : 0.7,
+        max_tokens: opts.maxTokens || 4000,
+      }),
+      signal: ctrl.signal,
+    });
+  } catch (e) {
+    clearTimeout(to);
+    const err = new Error('调用 Qwen 失败（网络/超时）：' + (e && e.message ? e.message : '未知错误'));
+    err.status = 502;
+    err.code = 'ai_upstream_error';
+    throw err;
+  }
+  clearTimeout(to);
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    const err = new Error('Qwen 返回 HTTP ' + r.status + '：' + t.slice(0, 300));
+    err.status = 502;
+    err.code = 'ai_upstream_error';
+    throw err;
+  }
+  let data;
+  try {
+    data = await r.json();
+  } catch (e) {
+    const err = new Error('Qwen 返回的内容不是合法 JSON。');
+    err.status = 502;
+    err.code = 'ai_bad_response';
+    throw err;
+  }
+  const content =
+    data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+  if (!content) {
+    const err = new Error('Qwen 返回了空内容。');
+    err.status = 502;
+    err.code = 'ai_bad_response';
+    throw err;
+  }
+  return content;
+}
+
+function parseJsonObject(text) {
+  if (!text) return null;
+  let s = String(text);
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) s = fenced[1];
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const o = JSON.parse(s.slice(start, end + 1));
+    return o && typeof o === 'object' ? o : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// ---------------- 维基百科（免费联网搜索源） ----------------
+async function wikiGet(url) {
+  // 429/5xx 时退避重试（维基会对短时间多次请求限流；尊重 Retry-After）
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': WIKI_UA }, signal: ctrl.signal });
+      if (r.ok) return await r.json();
+      if ((r.status === 429 || r.status >= 500) && attempt < 2) {
+        const ra = parseInt(r.headers.get('retry-after') || '0', 10);
+        const wait = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 10) * 1000 : (attempt + 1) * 2000;
+        await new Promise((res) => setTimeout(res, wait));
+        continue;
+      }
+      return null;
+    } catch (e) {
+      if (attempt < 2) {
+        await new Promise((res) => setTimeout(res, (attempt + 1) * 2000));
+        continue;
+      }
+      return null;
+    } finally {
+      clearTimeout(to);
+    }
+  }
+  return null;
+}
+async function wikiSearchSubject(name) {
+  const q = encodeURIComponent(name);
+  const d = await wikiGet(
+    WIKI_API + '?action=query&list=search&srsearch=' + q + '&format=json&srlimit=5&utf8=1&variant=zh-cn'
+  );
+  const hits = (d && d.query && d.query.search) || [];
+  const good = hits.filter((h) => h && h.ns === 0 && h.title);
+  if (!good.length) return null;
+  return good[0].title;
+}
+async function wikiExtract(title) {
+  const t = encodeURIComponent(title);
+  const d = await wikiGet(
+    WIKI_API +
+      '?action=query&prop=extracts&explaintext=1&exsectionformat=plain&titles=' +
+      t +
+      '&format=json&variant=zh-cn'
+  );
+  const pages = (d && d.query && d.query.pages) || {};
+  for (const k of Object.keys(pages)) {
+    const p = pages[k];
+    if (p && typeof p.extract === 'string' && p.extract.trim()) return p.extract;
+  }
+  return '';
+}
+
+// ---------------- 资料文本 → 章节 ----------------
+// 按行解析：小标题行（第X章 / 一、 / 1. / ## 等，或短行 + 下一行是长段落）切出章节；
+// 参考文献/参见等章节跳过（连同其内容一起跳过）。没有小标题时全文当一章“知识要点”。
+const REF_HEADINGS = /^(参考文献|参考资料|参见|参看|注释|外部链接|延伸阅读|相关条目|脚注|附录)/;
+const LINE_HEADING_RE =
+  /^(第[一二三四五六七八九十\d]+[章节编]|[一二三四五六七八九十]+[、.．\s]|\d+[、.．\s]|#{1,3}\s+|[（(][一二三四五六七八九十\d]+[）)])/;
+function parseSourceSections(text) {
+  const lines = String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (!lines.length) return [];
+  const isHeading = (line, next) => {
+    if (line.length > 25 || line.length < 2) return false;
+    if (/[。！？；：、，]$/.test(line)) return false;
+    if (LINE_HEADING_RE.test(line)) return true;
+    return line.length <= 15 && next && next.length > 40;
+  };
+  const chapters = [];
+  let cur = null;
+  let skipping = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const next = lines[i + 1] || '';
+    if (REF_HEADINGS.test(line)) {
+      skipping = true;
+      cur = null;
+      continue;
+    }
+    if (isHeading(line, next)) {
+      skipping = false;
+      const title = line
+        .replace(/^#{1,3}\s+/, '')
+        .replace(/^[（(][一二三四五六七八九十\d]+[）)]\s*/, '')
+        .slice(0, 30);
+      cur = { title, text: '' };
+      chapters.push(cur);
+    } else if (skipping) {
+      continue;
+    } else if (cur) {
+      cur.text += (cur.text ? ' ' : '') + line;
+    } else {
+      cur = { title: '概述', text: line };
+      chapters.push(cur);
+    }
+  }
+  const out = chapters
+    .map((c) => ({ title: c.title, text: c.text.slice(0, 3000) }))
+    .filter((c) => c.text && c.text.length >= 20)
+    .slice(0, 6);
+  if (!out.length) {
+    const all = lines.join(' ').slice(0, 3000);
+    if (all.length >= 20) return [{ title: '知识要点', text: all }];
+  }
+  return out;
+}
+
+function splitSentences(text) {
+  return String(text || '')
+    .split(/(?<=[。！？；])\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 12 && s.length <= 120);
+}
+
+// ---------------- 规则整理（没填 Key 时用） ----------------
+const CLZ_STOP = new Set(
+  '概述 简介 历史 发展 定义 概念 参考 参见 注释 目录 附录 前言 绪论 总结 结语 导言 概论 作用 功能 结构 分类 特点 意义 应用 方法 原理 过程 结果 影响 原因 类型 形式 内容 问题 研究 分析 介绍 说明 性质 条件 标准 要求 目的 背景 现状 趋势 关系 区别 联系'.split(' ')
+);
+// 边界字：标点 / 虚词 / 空白 / 数字拉丁（词的前后是这些，才算独立成词，不是长词的一部分）
+const BOUNDARY_CHARS = new Set(
+  ['，', '。', '、', '；', '：', '！', '？', '（', '）', '《', '》', '“', '”', '‘', '’', '…', '—', '～', '·', ' ', '\t', '\n', "'", '"'].concat(
+    '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'.split('')
+  )
+);
+const BOUNDARY_PARTICLES = new Set(
+  '的 是 在 和 与 或 有 为 由 从 到 对 就 都 也 及 并 但 若 如 被 把 给 让 向 往 于 则 而 且 者 们 了 着 过 之 其 以 每 各 该 此 彼 这 那 个'.split(' ')
+);
+function isBoundaryCh(ch) {
+  if (ch === undefined || ch === '') return true;
+  if (BOUNDARY_CHARS.has(ch)) return true;
+  if (BOUNDARY_PARTICLES.has(ch)) return true;
+  return false;
+}
+function isStandalone(text, idx, len) {
+  // 词在文本中某次出现时，前后都是边界（标点/虚词/起止），才是独立成词
+  const before = idx > 0 ? text[idx - 1] : '';
+  const after = idx + len < text.length ? text[idx + len] : '';
+  return isBoundaryCh(before) && isBoundaryCh(after);
+}
+function collectTerms(sections) {
+  const terms = [];
+  const seen = {};
+  const add = (t) => {
+    t = String(t || '').trim();
+    if (t.length < 2 || t.length > 6) return;
+    if (/[。！？；：、，\s]/.test(t)) return;
+    if (CLZ_STOP.has(t)) return;
+    if (!seen[t]) {
+      seen[t] = 1;
+      terms.push(t);
+    }
+  };
+  for (const s of sections) {
+    (s.title || '').split(/[、，,；;：:\s的与和及]/).forEach(add);
+    const txt = s.text || '';
+    (txt.match(/《([^》]{2,6})》/g) || []).forEach((x) => add(x.slice(1, -1)));
+    (txt.match(/“([^”]{2,6})”/g) || []).forEach((x) => add(x.slice(1, -1)));
+  }
+  // 高频词：全文里出现 >=3 次、后继字多样的 2-3 字词（后继字太单一的只是长词的一部分，如“织学”）
+  const full = sections.map((s) => (s.title || '') + ' ' + (s.text || '')).join(' ');
+  const freq = {};
+  const followers = {};
+  for (let len = 2; len <= 3; len++) {
+    for (let i = 0; i + len <= full.length; i++) {
+      const sub = full.slice(i, i + len);
+      if (!/^[\u4e00-\u9fff]+$/.test(sub)) continue;
+      freq[sub] = (freq[sub] || 0) + 1;
+      const fol = full[i + len] || '';
+      if (fol && /[\u4e00-\u9fff]/.test(fol)) {
+        followers[sub] = followers[sub] || {};
+        followers[sub][fol] = 1;
+      }
+    }
+  }
+  const frequent = Object.keys(freq)
+    .filter((t) => freq[t] >= 3 && Object.keys(followers[t] || {}).length >= 2)
+    .sort((a, b) => freq[b] - freq[a])
+    .slice(0, 40);
+  frequent.forEach(add);
+  // 只留至少有一次独立成词出现的术语（“物体”只在“动物体”里出现、“的研究”只在“X的研究”里出现，都不是独立词，滤掉）
+  return terms.filter((t) => {
+    let idx = full.indexOf(t);
+    while (idx >= 0) {
+      if (isStandalone(full, idx, t.length)) return true;
+      idx = full.indexOf(t, idx + t.length);
+    }
+    return false;
+  });
+}
+function buildClozeQuestions(sections, maxQ) {
+  const terms = collectTerms(sections);
+  if (terms.length < 4) return [];
+  const out = [];
+  const usedStems = {};
+  for (const s of sections) {
+    const sentences = splitSentences(s.text);
+    for (const sent of sentences) {
+      if (out.length >= maxQ) break;
+      if (sent.length < 15 || sent.length > 60) continue;
+      // 句中出现且只出现一次、且在句中独立成词的术语，才能挖空（“物体”在“动物体”里不算）
+      let hits = terms.filter((t) => {
+        let n = 0;
+        let idx = sent.indexOf(t);
+        let standalone = false;
+        while (idx >= 0) {
+          n++;
+          if (isStandalone(sent, idx, t.length)) standalone = true;
+          idx = sent.indexOf(t, idx + t.length);
+        }
+        return n === 1 && standalone;
+      });
+      hits = hits.filter((t) => !hits.some((o) => o !== t && o.indexOf(t) >= 0 && o.length > t.length));
+      if (hits.length !== 1) continue;
+      const term = hits[0];
+      // 干扰项：池里其他术语，长度相近优先；排除与答案互相包含的词（“组织学”与“组织学研究”不能同题）
+      const distractors = terms
+        .filter((t) => t !== term && t.indexOf(term) < 0 && term.indexOf(t) < 0)
+        .sort((a, b) => Math.abs(a.length - term.length) - Math.abs(b.length - term.length))
+        .slice(0, 3);
+      if (distractors.length < 3) continue;
+      const options = [term].concat(distractors);
+      const rot = sent.length % options.length;
+      const shuffled = options.slice(rot).concat(options.slice(0, rot));
+      const stem = sent.replace(term, '____');
+      if (usedStems[stem]) continue;
+      usedStems[stem] = 1;
+      out.push({
+        stem,
+        options: shuffled,
+        answer: shuffled.indexOf(term),
+        explanation: '原文：' + sent,
+        source: '网络搜集',
+      });
+    }
+    if (out.length >= maxQ) break;
+  }
+  return out;
+}
+function organizeHeuristic(subjectName, sections) {
+  const chapters = [];
+  let totalKp = 0;
+  for (const s of sections.slice(0, 5)) {
+    const sentences = splitSentences(s.text);
+    const kps = [];
+    for (let i = 0; i < sentences.length && kps.length < 3 && totalKp < 6; i++) {
+      const sent = sentences[i];
+      const detail = sentences[i + 1] ? sent + ' ' + sentences[i + 1] : sent;
+      kps.push({ text: sent, detail, summary: sent });
+    }
+    if (kps.length) {
+      chapters.push({ title: s.title, key_points: kps });
+      totalKp += kps.length;
+    }
+  }
+  if (!chapters.length) return { chapters: [], questions: [], organized_by: 'heuristic' };
+  const questions = buildClozeQuestions(sections, 5);
+  return { chapters, questions, organized_by: 'heuristic' };
+}
+
+// ---------------- 千问整理（填了 Key 时用） ----------------
+async function organizeWithQwen(apiKey, subjectName, sourceText) {
+  const src = String(sourceText || '').slice(0, 8000);
+  const prompt =
+    '你是大学医学/通识课程的教研老师。请把下面关于《' +
+    subjectName +
+    '》的参考资料整理成复习用的知识点和选择题。' +
+    '\n参考资料（可能来自百科，内容以它为准，不要编造超出资料的内容）：\n' +
+    src +
+    '\n要求：只返回一个 JSON 对象，不要任何其他文字，不要用代码块包裹。格式：{"chapters": [{"title": "章节名", "key_points": [{"text": "知识点（一句话概念）", "detail": "详细讲解（2-4句）", "summary": "一句话总结"}]}], "questions": [{"stem": "题干", "options": ["A", "B", "C", "D"], "answer": 0, "explanation": "解析"}]}。' +
+    '\n章节 2-4 个；知识点一共 4-6 个（每个都要有 detail 和 summary）；题目 5-6 道单项选择题，每题 4 个选项、有且只有一个正确答案，答案是正确选项的下标（0-3），每题附一句话解析。题目要紧扣上面资料里的事实。';
+  const content = await callQwen(apiKey, [{ role: 'user', content: prompt }], { maxTokens: 5000, timeout: 75000 });
+  const obj = parseJsonObject(content);
+  if (!obj || !Array.isArray(obj.chapters)) return null;
+  const chapters = [];
+  for (const ch of obj.chapters.slice(0, 5)) {
+    const kps = (Array.isArray(ch.key_points) ? ch.key_points : [])
+      .filter((kp) => kp && typeof kp.text === 'string' && kp.text.trim())
+      .slice(0, 4)
+      .map((kp) => ({
+        text: kp.text.trim().slice(0, 200),
+        detail: typeof kp.detail === 'string' ? kp.detail.trim().slice(0, 600) : '',
+        summary: typeof kp.summary === 'string' ? kp.summary.trim().slice(0, 200) : '',
+      }));
+    if (kps.length) chapters.push({ title: String(ch.title || '知识要点').slice(0, 30), key_points: kps });
+  }
+  const questions = (Array.isArray(obj.questions) ? obj.questions : [])
+    .map((q) => {
+      if (!q || typeof q.stem !== 'string' || !Array.isArray(q.options)) return null;
+      const options = q.options.map((o) => String(o)).filter(Boolean);
+      if (options.length < 2 || options.length > 6) return null;
+      let ans = q.answer;
+      if (typeof ans === 'string') {
+        const t = ans.trim().toUpperCase();
+        if (/^[A-F]$/.test(t)) ans = t.charCodeAt(0) - 65;
+        else ans = parseInt(t, 10);
+      }
+      if (typeof ans !== 'number' || ans < 0 || ans >= options.length) return null;
+      if (!q.stem.trim()) return null;
+      return {
+        stem: q.stem.trim(),
+        options,
+        answer: ans,
+        explanation: typeof q.explanation === 'string' ? q.explanation.trim() : '',
+        source: 'AI出题',
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 8);
+  if (!chapters.length) return null;
+  return { chapters, questions, organized_by: 'qwen' };
+}
+
+// 把整理结果拼成页面自加学科的对象（与页面 customSubjects 结构一致）
+function buildCollectedSubject(name, organized, sourceLabel) {
+  const stamp = Date.now().toString(36);
+  const sid = 'web-' + stamp + Math.floor(Math.random() * 1000);
+  const chapters = (organized.chapters || []).map((ch, i) => ({
+    id: sid + '-ch' + (i + 1),
+    number: i + 1,
+    title: ch.title || '第' + (i + 1) + '章',
+    key_points: (ch.key_points || []).map((kp, j) => ({
+      kid: 'kp-' + (i + 1) + '-' + (j + 1),
+      text: kp.text || '',
+      detail: kp.detail || '',
+      summary: kp.summary || '',
+    })),
+    questions: [],
+  }));
+  // 题目按章节轮流分配，页面刷题按章节取题
+  (organized.questions || []).forEach((q, i) => {
+    if (!chapters.length) return;
+    const ch = chapters[i % chapters.length];
+    ch.questions.push({
+      id: sid + '-q' + (i + 1),
+      type: 'choice',
+      stem: q.stem,
+      options: q.options,
+      answer: q.answer,
+      explanation: q.explanation || '',
+      source: q.source || '网络搜集',
+    });
+  });
+  return {
+    id: sid,
+    name: String(name).slice(0, 50),
+    exam_date: null,
+    textbook: sourceLabel || '网络搜集',
+    source: 'custom',
+    chapters,
+  };
+}
+
+function normName(s) {
+  return String(s || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·・]/g, '');
+}
+function nameMatches(a, b) {
+  const x = normName(a);
+  const y = normName(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if (x.length < 2 || y.length < 2) return false;
+  return x.indexOf(y) >= 0 || y.indexOf(x) >= 0;
+}
+async function getUserSettings(userKey) {
+  const r = await pool.query('SELECT data FROM settings WHERE user_key=$1', [userKey]);
+  const d = r.rows.length ? r.rows[0].data : {};
+  return d && typeof d === 'object' ? d : {};
+}
+
+// POST /api/search/subject {subject, api_key?}
+// 顺序：个人库 → 公共库 → 联网搜集。搜集结果由页面写进自加学科（随账号同步），
+// 后端只做搜索 + 整理，不直接写设置（避免与页面整量同步设置互相覆盖）。
+app.post(
+  '/api/search/subject',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    if (!subject || subject.length > 50) {
+      return res.status(400).json({ error: 'bad_subject', message: '科目名不能为空，最多 50 字。' });
+    }
+    const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+    const forceWeb = body.force_web === true;
+    // 1. 个人库（本账号自加学科）
+    const settings = await getUserSettings(req.userKey);
+    const customs = Array.isArray(settings.customSubjects) ? settings.customSubjects : [];
+    const mineExact = customs.find((s) => s && normName(s.name) === normName(subject));
+    const mine = mineExact || customs.find((s) => s && nameMatches(s.name, subject));
+    if (mine) {
+      return res.json({
+        origin: 'personal',
+        match: mineExact ? 'exact' : 'related',
+        subject: mine,
+        message: mineExact
+          ? '你的个人库里已经有《' + mine.name + '》。'
+          : '你的个人库里没有《' + subject + '》，但有相关的《' + mine.name + '》。',
+      });
+    }
+    // 2. 公共库（内置 8 科）；force_web 时跳过（用户要点名联网搜集）
+    if (!forceWeb) {
+      const libExact = LIBRARY.find((s) => normName(s.name) === normName(subject));
+      const lib = libExact || LIBRARY.find((s) => nameMatches(s.name, subject));
+      if (lib) {
+        return res.json({
+          origin: 'library',
+          match: libExact ? 'exact' : 'related',
+          subject: lib,
+          message: libExact
+            ? '公共库里有《' + lib.name + '》，直接就能用。'
+            : '公共库里没有《' + subject + '》，但有相关的《' + lib.name + '》。',
+        });
+      }
+    }
+    // 3. 联网搜集（中文维基百科）
+    const title = await wikiSearchSubject(subject);
+    if (!title) {
+      return res.json({
+        origin: 'none',
+        message: '网上没搜到《' + subject + '》的相关内容。可以换个名字再试，或把手头的大纲/笔记粘贴进来整理入库。',
+      });
+    }
+    const text = await wikiExtract(title);
+    if (!text || text.length < 100) {
+      return res.json({
+        origin: 'none',
+        message: '搜到了《' + title + '》，但内容太少没法整理。可以换个名字再试，或粘贴资料整理入库。',
+      });
+    }
+    const sections = parseSourceSections(text);
+    let organized = null;
+    let organizedBy = 'heuristic';
+    let qwenError = '';
+    if (apiKey) {
+      try {
+        organized = await organizeWithQwen(apiKey, subject, text);
+        if (organized) organizedBy = 'qwen';
+      } catch (e) {
+        qwenError = e && e.message ? e.message : '千问调用失败';
+        organized = null;
+      }
+    }
+    if (!organized) organized = organizeHeuristic(subject, sections);
+    const subj = buildCollectedSubject(subject, organized, '网络搜集（维基百科：' + title + '）');
+    res.json({
+      origin: 'web',
+      subject: subj,
+      organized_by: organizedBy,
+      qwen_error: qwenError || undefined,
+      sources: [{ title, url: WIKI_ARTICLE + encodeURIComponent(title.replace(/ /g, '_')) }],
+      key_points: subj.chapters.reduce((n, c) => n + c.key_points.length, 0),
+      questions: subj.chapters.reduce((n, c) => n + c.questions.length, 0),
+      message:
+        organizedBy === 'qwen'
+          ? '已从网上搜集并用 AI 整理入库。'
+          : '已从网上搜集并整理入库（没填千问 Key，用规则整理；填 Key 后可让 AI 整理出更好的题目）。',
+    });
+  })
+);
+
+// POST /api/search/organize {subject, text, api_key?}
+// 粘贴资料整理入库：用户把自己的大纲/笔记粘贴进来，按同一套逻辑整理成学科。
+app.post(
+  '/api/search/organize',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (!subject || subject.length > 50) {
+      return res.status(400).json({ error: 'bad_subject', message: '科目名不能为空，最多 50 字。' });
+    }
+    if (text.trim().length < 100) {
+      return res.status(400).json({ error: 'text_too_short', message: '粘贴的内容太少（至少 100 字），再多贴一点。' });
+    }
+    if (text.length > 50000) {
+      return res.status(400).json({ error: 'text_too_long', message: '粘贴的内容太多（最多 5 万字），分两次整理。' });
+    }
+    const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+    let sections = parseSourceSections(text);
+    if (!sections.length) sections = [{ title: '知识要点', text: text.slice(0, 3000) }];
+    let organized = null;
+    let organizedBy = 'heuristic';
+    let qwenError = '';
+    if (apiKey) {
+      try {
+        organized = await organizeWithQwen(apiKey, subject, text);
+        if (organized) organizedBy = 'qwen';
+      } catch (e) {
+        qwenError = e && e.message ? e.message : '千问调用失败';
+        organized = null;
+      }
+    }
+    if (!organized) organized = organizeHeuristic(subject, sections);
+    const subj = buildCollectedSubject(subject, organized, '粘贴资料整理');
+    res.json({
+      origin: 'paste',
+      subject: subj,
+      organized_by: organizedBy,
+      qwen_error: qwenError || undefined,
+      key_points: subj.chapters.reduce((n, c) => n + c.key_points.length, 0),
+      questions: subj.chapters.reduce((n, c) => n + c.questions.length, 0),
+      message:
+        organizedBy === 'qwen'
+          ? '已用 AI 整理入库。'
+          : '已整理入库（没填千问 Key，用规则整理；填 Key 后可让 AI 整理出更好的题目）。',
+    });
+  })
+);
+
+// POST /api/ai/ask {question, subject?, api_key}
+// AI 旁问：随时追问不懂的知识点，返回详细讲解 + 一句话总结（与站内版 asktutor 同款）。
+app.post(
+  '/api/ai/ask',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+    if (!apiKey) {
+      return res.status(400).json({
+        error: 'qwen_key_missing',
+        message: '还没填千问 API Key。请在设置页的「千问 API Key」里填入你的 Key（旁边有「如何获取 API Key」教程链接），填好就能旁问。',
+      });
+    }
+    const question = typeof body.question === 'string' ? body.question.trim() : '';
+    if (!question || question.length > 500) {
+      return res.status(400).json({ error: 'bad_question', message: '问题不能为空，最多 500 字。' });
+    }
+    const subjectName = typeof body.subject === 'string' ? body.subject.trim().slice(0, 50) : '';
+    let context = '';
+    if (subjectName) {
+      const subj =
+        LIBRARY.find((s) => normName(s.name) === normName(subjectName)) ||
+        LIBRARY.find((s) => nameMatches(s.name, subjectName));
+      if (subj) {
+        const kps = [];
+        subj.chapters.forEach((c) =>
+          (c.key_points || []).forEach((kp) => {
+            if (kps.length < 8) kps.push(typeof kp === 'object' ? kp.text : String(kp));
+          })
+        );
+        if (kps.length) {
+          context = '\n本科相关知识点（仅供参考，回答以教材口径为准）：\n' + kps.map((k, i) => i + 1 + '. ' + k).join('\n');
+        }
+      }
+    }
+    const prompt =
+      '你是大学医学/通识课程的辅导老师，学生正在复习，问了一个不懂的知识点。请用中文回答' +
+      (subjectName ? '（科目：' + subjectName + '）' : '') +
+      '。' +
+      context +
+      '\n学生的问题：' +
+      question +
+      '\n要求：先详细讲解（3-6 句话，讲清概念、机制和要点，按人卫教材口径，不要编造）；最后给一句话总结。' +
+      '只返回一个 JSON 对象，不要任何其他文字，不要用代码块包裹。格式：{"detail": "详细讲解", "summary": "一句话总结"}。';
+    let content;
+    try {
+      content = await callQwen(apiKey, [{ role: 'user', content: prompt }], { maxTokens: 2000 });
+    } catch (e) {
+      return res.status(e.status || 502).json({ error: e.code || 'ai_upstream_error', message: e.message });
+    }
+    const obj = parseJsonObject(content);
+    let detail = '';
+    let summary = '';
+    if (obj && typeof obj.detail === 'string') {
+      detail = obj.detail.trim();
+      summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
+    }
+    if (!detail) {
+      detail = String(content || '').trim();
+      const m = detail.match(/一句话总结[：:]\s*(.+)$/);
+      if (m) {
+        summary = m[1].trim();
+        detail = detail.slice(0, m.index).trim();
+      }
+      if (!detail) {
+        return res.status(502).json({ error: 'ai_bad_response', message: 'Qwen 返回的内容无法解析，请重试。' });
+      }
+      if (!summary) {
+        const ss = detail.split(/(?<=[。！？])\s*/).filter(Boolean);
+        summary = ss.length > 1 ? ss[ss.length - 1] : '';
+      }
+    }
+    res.json({ answer: detail, summary, model: 'qwen-turbo' });
+  })
+);
+
+// ---------------- 学习通（Chaoxing，直连取资料） ----------------
+// 只取资料：登录 / 扫码 / Cookie 导入 / 课程与章节同步。不刷课、不答题、不碰考试。
+// 密码只在本次请求内存中使用，不存、不记日志；只保存会话 Cookie。
+const CX = {
+  passport: 'https://passport2.chaoxing.com',
+  loginPage: 'https://passport2.chaoxing.com/login',
+  fanyalogin: 'https://passport2.chaoxing.com/fanyalogin',
+  createqr: 'https://passport2.chaoxing.com/createqr',
+  getauthstatus: 'https://passport2.chaoxing.com/getauthstatus',
+  backclazz: 'https://mooc1-api.chaoxing.com/mycourse/backclazzdata',
+  studentcourse: 'https://mooc1.chaoxing.com/mycourse/studentcourse',
+  // 网页版登录密码 AES-CBC 加密固定密钥（t=true 时使用），IV 与密钥相同
+  TRANSFER_KEY: 'u2oh6Vu^HWe4_AES',
+};
+const CX_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+function cxParseSetCookie(headers, jar) {
+  let list = [];
+  if (typeof headers.getSetCookie === 'function') {
+    try {
+      list = headers.getSetCookie();
+    } catch (e) {}
+  }
+  if (!list.length && typeof headers.raw === 'function') {
+    try {
+      list = headers.raw()['set-cookie'] || [];
+    } catch (e) {}
+  }
+  for (const sc of list) {
+    const semi = sc.indexOf(';');
+    const pair = semi >= 0 ? sc.slice(0, semi) : sc;
+    const eq = pair.indexOf('=');
+    if (eq > 0) jar[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+  }
+}
+function cxCookieHeader(jar) {
+  return Object.keys(jar)
+    .map((k) => k + '=' + jar[k])
+    .join('; ');
+}
+// 带 Cookie 罐、手动跟随重定向（每步都收 Cookie）的请求
+async function cxFetch(url, opts, jar) {
+  opts = opts || {};
+  let current = url;
+  let method = opts.method || 'GET';
+  let body = opts.body;
+  for (let i = 0; i < 6; i++) {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), opts.timeout || 20000);
+    let res;
+    try {
+      res = await fetch(current, {
+        method,
+        headers: Object.assign({ 'User-Agent': CX_UA, Cookie: cxCookieHeader(jar) }, opts.headers || {}),
+        body,
+        redirect: 'manual',
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(to);
+    }
+    cxParseSetCookie(res.headers, jar);
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return res;
+      current = new URL(loc, current).toString();
+      method = 'GET';
+      body = undefined;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('too_many_redirects');
+}
+function cxEncryptPassword(pwd) {
+  const key = Buffer.from(CX.TRANSFER_KEY, 'utf8');
+  const cipher = crypto.createCipheriv('aes-128-cbc', key, key);
+  return Buffer.concat([cipher.update(pwd, 'utf8'), cipher.final()]).toString('base64');
+}
+function cxPickHidden(html, name) {
+  // 先定位含 id/name 的整行 input，再取 value（不依赖属性顺序；uuid/enc 行是 value 在前、id 在后）
+  const tagRe = new RegExp('<input[^>]*(?:id|name)=["\']' + name + '["\'][^>]*>', 'i');
+  const m = html.match(tagRe);
+  if (!m) return '';
+  const vm = m[0].match(/value=["']([^"']*)["']/i);
+  return vm ? vm[1] : '';
+}
+async function cxGetLoginPage(jar) {
+  const res = await cxFetch(CX.loginPage, { timeout: 20000 }, jar);
+  const html = await res.text();
+  return { uuid: cxPickHidden(html, 'uuid'), enc: cxPickHidden(html, 'enc'), t: cxPickHidden(html, 't'), fid: cxPickHidden(html, 'fid'), refer: cxPickHidden(html, 'refer') };
+}
+async function cxValidate(jar) {
+  try {
+    const res = await cxFetch(CX.backclazz, { timeout: 15000 }, jar);
+    const text = await res.text();
+    if (!text || /<html/i.test(text.slice(0, 500))) return { ok: false };
+    let d = null;
+    try {
+      d = JSON.parse(text);
+    } catch (e) {
+      return { ok: false };
+    }
+    return { ok: true, data: d };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+function cxParseCourses(data) {
+  let arr = null;
+  if (Array.isArray(data)) arr = data;
+  else if (data && Array.isArray(data.result)) arr = data.result;
+  else if (data && Array.isArray(data.data)) arr = data.data;
+  else if (data && Array.isArray(data.list)) arr = data.list;
+  else if (data && Array.isArray(data.channelList)) arr = data.channelList;
+  if (!arr) return [];
+  return arr
+    .map((c) => ({
+      courseId: String(c.courseId || c.courseid || c.id || ''),
+      clazzId: String(c.clazzId || c.clazzid || c.classId || ''),
+      cpi: String(c.cpi || ''),
+      name: c.courseName || c.name || c.title || '',
+      teacher: c.teacherName || c.teacher || '',
+      raw: c,
+    }))
+    .filter((c) => c.courseId && c.clazzId);
+}
+// 章节解析：章节接口返回 200 时，可能是 JSON（根 data，里面是班级对象 + 嵌套的章节数组），
+// 也可能是课程页 HTML（章节名嵌在 "chapterName"/"knowledgeName" 里）。
+// 按真实结构解析：只从“章节数组”里的条目取名字。班级对象自身的 name 是课程名、不是章节，不取。
+// 真实返回结构（用户实测）：根 data；班级对象字段 allowdownload、chatid、name、information、id、
+// state、bbsid、classscore、isstart、discuss，cpi 有。章节嵌在班级对象里的章节数组中。
+const CX_CHAPTER_KEYS = /^(knowledges?|chapterList|chapters?|knowledge|catalog|subChapters?|subKnowledges?)$/i;
+const CX_LOOSE_KEYS = /^(nodes|children|items|list)$/i;
+const CX_CHILD_KEYS = /^(children|knowledges?|chapterList|chapters?|subChapters?|subKnowledges?|nodes|items)$/i;
+const CX_NAME_KEYS = ['chapterName', 'knowledgeName', 'name', 'label', 'title', 'text'];
+function cxChapterName(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const k of CX_NAME_KEYS) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+function cxPushChapter(out, seen, t) {
+  const s = String(t || '').replace(/\s+/g, ' ').trim();
+  if (s && s.length <= 80 && !seen[s]) {
+    seen[s] = 1;
+    out.push(s);
+  }
+}
+function cxIsChapterArray(arr) {
+  // 一组对象，每项有名字，且至少一项带 id/顺序/子节点字段（像章节，不像普通名单）
+  if (!Array.isArray(arr) || !arr.length) return false;
+  let named = 0;
+  for (const it of arr) {
+    if (it && typeof it === 'object' && cxChapterName(it)) named++;
+  }
+  if (!named) return false;
+  return arr.some(function (it) {
+    if (!it || typeof it !== 'object') return false;
+    if (it.id !== undefined || it.chapterId !== undefined || it.knowledgeId !== undefined || it.order !== undefined || it.index !== undefined || it.level !== undefined || it.parentId !== undefined || it.pid !== undefined) return true;
+    return Object.keys(it).some(function (k) { return CX_CHILD_KEYS.test(k) && Array.isArray(it[k]); });
+  });
+}
+function cxWalkChapters(node, out, seen, depth) {
+  if (!node || depth > 8) return;
+  if (Array.isArray(node)) {
+    for (const it of node) cxWalkChapters(it, out, seen, depth + 1);
+    return;
+  }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (Array.isArray(v) && (CX_CHAPTER_KEYS.test(k) || (CX_LOOSE_KEYS.test(k) && cxIsChapterArray(v)))) {
+        // 章节数组：按顺序取名字，再递归进子节点
+        for (const it of v) {
+          if (it && typeof it === 'object') {
+            const nm = cxChapterName(it);
+            if (nm) cxPushChapter(out, seen, nm);
+            cxWalkChapters(it, out, seen, depth + 1);
+          }
+        }
+      } else if (typeof v === 'string' && v.length > 2 && (v[0] === '{' || v[0] === '[')) {
+        // information 这类字段可能是 JSON 字符串，解析后继续找
+        try {
+          cxWalkChapters(JSON.parse(v), out, seen, depth + 1);
+        } catch (e) {}
+      } else if (v && typeof v === 'object') {
+        cxWalkChapters(v, out, seen, depth + 1);
+      }
+    }
+    return;
+  }
+}
+function cxFindAnyChapterArray(node, depth) {
+  // 兜底：整棵树里找第一个像章节的数组（章节 key 不在预料中时用）
+  if (!node || depth > 8) return null;
+  if (Array.isArray(node)) {
+    if (cxIsChapterArray(node)) return node;
+    for (const it of node) {
+      const r = cxFindAnyChapterArray(it, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (Array.isArray(v) && cxIsChapterArray(v)) return v;
+      const r = cxFindAnyChapterArray(v, depth + 1);
+      if (r) return r;
+    }
+  }
+  return null;
+}
+function cxExtractChapters(text) {
+  const out = [];
+  const seen = {};
+  if (typeof text === 'string' && text.trim()) {
+    const t = text.trim();
+    if (t[0] === '{' || t[0] === '[') {
+      let d = null;
+      try {
+        d = JSON.parse(t);
+      } catch (e) {}
+      if (d) {
+        cxWalkChapters(d, out, seen, 0);
+        if (!out.length) {
+          const any = cxFindAnyChapterArray(d, 0);
+          if (any) {
+            for (const it of any) {
+              if (it && typeof it === 'object') {
+                const nm = cxChapterName(it);
+                if (nm) cxPushChapter(out, seen, nm);
+                cxWalkChapters(it, out, seen, 1);
+              }
+            }
+          }
+        }
+      }
+    }
+    // JSON 里没找到，再用正则兜底（HTML 课程页、嵌在脚本里的 JSON 都能抓到）
+    if (!out.length) {
+      let m;
+      const re1 = /"chapterName"\s*:\s*"([^"]+)"/g;
+      while ((m = re1.exec(text)) !== null) cxPushChapter(out, seen, m[1]);
+      const re2 = /"knowledgeName"\s*:\s*"([^"]+)"/g;
+      while ((m = re2.exec(text)) !== null) cxPushChapter(out, seen, m[1]);
+    }
+  }
+  return out.slice(0, 100);
+}
+async function cxGetSession(userKey) {
+  const r = await pool.query('SELECT cookies, qr_uuid, qr_enc, qr_created_at FROM chaoxing_sessions WHERE user_key=$1', [userKey]);
+  if (!r.rows.length) return null;
+  const row = r.rows[0];
+  return { cookies: row.cookies || {}, qrUuid: row.qr_uuid, qrEnc: row.qr_enc, qrCreatedAt: row.qr_created_at };
+}
+async function cxSaveSession(userKey, cookies) {
+  // 真正登录成功：清掉二维码标记（二维码已被消费），只留会话 Cookie
+  await pool.query(
+    `INSERT INTO chaoxing_sessions(user_key, cookies, qr_uuid, qr_enc, qr_created_at, updated_at) VALUES($1,$2,NULL,NULL,NULL,now())
+     ON CONFLICT (user_key) DO UPDATE SET cookies=EXCLUDED.cookies, qr_uuid=NULL, qr_enc=NULL, qr_created_at=NULL, updated_at=now()`,
+    [userKey, JSON.stringify(cookies || {})]
+  );
+}
+async function cxSaveQr(userKey, jar, uuid, enc) {
+  await pool.query(
+    `INSERT INTO chaoxing_sessions(user_key, cookies, qr_uuid, qr_enc, qr_created_at, updated_at)
+     VALUES($1,$2,$3,$4,now(),now())
+     ON CONFLICT (user_key) DO UPDATE SET cookies=EXCLUDED.cookies, qr_uuid=EXCLUDED.qr_uuid, qr_enc=EXCLUDED.qr_enc, qr_created_at=now(), updated_at=now()`,
+    [userKey, JSON.stringify(jar || {}), uuid, enc]
+  );
+}
+async function cxClearSession(userKey) {
+  await pool.query('DELETE FROM chaoxing_sessions WHERE user_key=$1', [userKey]);
+}
+
+// 学习通接口统一走 /api/chaoxing，需注册用户（X-User-Key）+ 数据库（存会话）
+app.use('/api/chaoxing', needDb, requireUser);
+
+// 登录态
+app.get(
+  '/api/chaoxing/status',
+  asyncHandler(async (req, res) => {
+    const sess = await cxGetSession(req.userKey);
+    if (!sess || !sess.cookies || !Object.keys(sess.cookies).length) {
+      return res.json({ logged_in: false, has_session: false });
+    }
+    const jar = Object.assign({}, sess.cookies);
+    const v = await cxValidate(jar);
+    res.json({ logged_in: !!v.ok, has_session: true });
+  })
+);
+
+// 账号密码登录（密码只用一次，不存）
+app.post(
+  '/api/chaoxing/login',
+  asyncHandler(async (req, res) => {
+    const username = typeof req.body.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (!username || !password) {
+      return res.status(400).json({ error: 'bad_login', message: '请填写学习通账号和密码。' });
+    }
+    const jar = {};
+    let page = { t: 'true', fid: '', refer: '' };
+    try {
+      page = await cxGetLoginPage(jar);
+    } catch (e) {
+      // 登录页取不到就按 t=true 继续，失败时再报
+      page = { t: 'true', fid: '', refer: '' };
+    }
+    const encPwd = page.t === 'true' ? cxEncryptPassword(password) : password;
+    const form = new URLSearchParams({
+      fid: page.fid || '',
+      uname: username,
+      password: encPwd,
+      refer: page.refer || '',
+      t: page.t || 'true',
+    });
+    let r;
+    try {
+      r = await cxFetch(CX.fanyalogin, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+        timeout: 20000,
+      }, jar);
+    } catch (e) {
+      return res.status(502).json({ error: 'cx_network', message: '连接学习通失败：' + (e && e.message ? e.message : '网络错误') });
+    }
+    const text = await r.text();
+    let d = null;
+    try {
+      d = JSON.parse(text);
+    } catch (e) {
+      return res.status(502).json({ error: 'cx_bad_response', message: '学习通返回的内容无法解析。' });
+    }
+    if (d && d.status) {
+      await cxSaveSession(req.userKey, jar);
+      const v = await cxValidate(jar);
+      if (!v.ok) {
+        return res.status(502).json({ error: 'cx_validate_failed', message: '登录后校验会话失败，请重试或改用扫码/导入 Cookie。' });
+      }
+      return res.json({ ok: true, message: '登录成功。' });
+    }
+    const msg2 = (d && d.msg2) || '账号或密码错误。';
+    if (/验证|短信|扫码|二次/.test(msg2)) {
+      return res.status(401).json({ error: 'login_verification_required', message: '学习通要求二次验证（' + msg2 + '）。请改用扫码登录或导入 Cookie。' });
+    }
+    return res.status(401).json({ error: 'login_failed', message: msg2 });
+  })
+);
+
+// 生成登录二维码（手机扫码用）
+app.get(
+  '/api/chaoxing/qr',
+  asyncHandler(async (req, res) => {
+    const jar = {};
+    let page;
+    try {
+      page = await cxGetLoginPage(jar);
+    } catch (e) {
+      return res.status(502).json({ error: 'cx_network', message: '取学习通登录页失败：' + (e && e.message ? e.message : '网络错误') });
+    }
+    if (!page.uuid) {
+      return res.status(502).json({ error: 'cx_no_uuid', message: '没取到登录二维码参数（uuid），请重试。' });
+    }
+    let img;
+    try {
+      img = await cxFetch(CX.createqr + '?uuid=' + encodeURIComponent(page.uuid), { timeout: 20000 }, jar);
+    } catch (e) {
+      return res.status(502).json({ error: 'cx_network', message: '取二维码失败：' + (e && e.message ? e.message : '网络错误') });
+    }
+    const buf = Buffer.from(await img.arrayBuffer());
+    const isPng = buf.length > 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isJpeg = buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    if (!isPng && !isJpeg) {
+      return res.status(502).json({ error: 'cx_bad_qr', message: '学习通没有返回二维码图片，请重试。' });
+    }
+    await cxSaveQr(req.userKey, jar, page.uuid, page.enc || '');
+    res.json({
+      qr_image: 'data:' + (isPng ? 'image/png' : 'image/jpeg') + ';base64,' + buf.toString('base64'),
+      expires_in: 180,
+    });
+  })
+);
+
+// 轮询扫码状态（前端每 3 秒调一次，最多 50 次）
+app.get(
+  '/api/chaoxing/qr/status',
+  asyncHandler(async (req, res) => {
+    const sess = await cxGetSession(req.userKey);
+    if (!sess || !sess.qrUuid) {
+      return res.json({ status: 'expired', message: '二维码不存在或已过期，请重新生成。' });
+    }
+    if (sess.qrCreatedAt && Date.now() - new Date(sess.qrCreatedAt).getTime() > 180000) {
+      return res.json({ status: 'expired', message: '二维码已过期（3 分钟），请重新生成。' });
+    }
+    const jar = Object.assign({}, sess.cookies || {});
+    const form = new URLSearchParams({ uuid: sess.qrUuid, enc: sess.qrEnc || '' });
+    let r;
+    try {
+      r = await cxFetch(CX.getauthstatus, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(),
+        timeout: 15000,
+      }, jar);
+    } catch (e) {
+      return res.status(502).json({ error: 'cx_network', message: '查询扫码状态失败：' + (e && e.message ? e.message : '网络错误') });
+    }
+    const text = await r.text();
+    let d = null;
+    try {
+      d = JSON.parse(text);
+    } catch (e) {
+      return res.json({ status: 'waiting' });
+    }
+    if (d && d.status === true) {
+      await cxSaveSession(req.userKey, jar);
+      const v = await cxValidate(jar);
+      if (!v.ok) {
+        return res.json({ status: 'waiting', message: '已扫码，正在确认会话…' });
+      }
+      return res.json({ status: 'confirmed' });
+    }
+    if (d && (d.type === 4 || d.type === '4')) {
+      return res.json({ status: 'scanned', message: '已扫码，请在学习通 App 里点确认。' });
+    }
+    return res.json({ status: 'waiting' });
+  })
+);
+
+// 导入 Cookie（先校验有效才存）
+app.post(
+  '/api/chaoxing/cookie',
+  asyncHandler(async (req, res) => {
+    const jar = {};
+    if (typeof req.body.cookie === 'string' && req.body.cookie.trim()) {
+      req.body.cookie.split(';').forEach((part) => {
+        const eq = part.indexOf('=');
+        if (eq > 0) jar[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+      });
+    } else if (Array.isArray(req.body.cookies)) {
+      req.body.cookies.forEach((c) => {
+        if (c && c.name && typeof c.value === 'string') jar[c.name] = c.value;
+      });
+    }
+    if (!Object.keys(jar).length) {
+      return res.status(400).json({ error: 'bad_cookie', message: '没有读到 Cookie，请按教程从浏览器里复制。' });
+    }
+    const v = await cxValidate(jar);
+    if (!v.ok) {
+      return res.status(401).json({ error: 'invalid_cookie', message: 'Cookie 无效或已过期，请重新登录学习通后再复制。' });
+    }
+    await cxSaveSession(req.userKey, jar);
+    res.json({ ok: true, message: 'Cookie 已导入并校验通过。' });
+  })
+);
+
+// 同步课程资料（课程列表 + 每门课章节目录，存进个人库）
+app.post(
+  '/api/chaoxing/sync',
+  asyncHandler(async (req, res) => {
+    const sess = await cxGetSession(req.userKey);
+    if (!sess || !sess.cookies || !Object.keys(sess.cookies).length) {
+      return res.status(401).json({ error: 'not_logged_in', message: '还没登录学习通，请先扫码/账号密码/导入 Cookie 登录。' });
+    }
+    const jar = Object.assign({}, sess.cookies);
+    const v = await cxValidate(jar);
+    if (!v.ok) {
+      // 还带着二维码标记 = 只生成过二维码、从未真正登录；否则是登录过的会话过期
+      if (sess.qrUuid) {
+        return res.status(401).json({ error: 'not_logged_in', message: '还没登录学习通，请先扫码/账号密码/导入 Cookie 登录。' });
+      }
+      return res.status(401).json({ error: 'session_expired', message: '学习通会话已过期，请重新登录。' });
+    }
+    const courses = cxParseCourses(v.data);
+    if (!courses.length) {
+      return res.json({ ok: true, courses: 0, chapters: 0, saved: 0, message: '账号下没有读到课程。' });
+    }
+    // 先清掉上次同步的学习通课程，再重新写入（重复同步即更新）
+    await pool.query("DELETE FROM materials WHERE user_key=$1 AND kind='chaoxing-course'", [req.userKey]);
+    let chapterTotal = 0;
+    let saved = 0;
+    for (const c of courses.slice(0, 30)) {
+      let chapters = [];
+      // 课程对象里自带的章节数组（有的接口会带）
+      for (const k of Object.keys(c.raw || {})) {
+        if (/chapter|knowledge/i.test(k) && Array.isArray(c.raw[k])) {
+          chapters = c.raw[k].map((x) => (x && (x.chapterName || x.knowledgeName || x.name || x.title)) || '').filter(Boolean);
+          if (chapters.length) break;
+        }
+      }
+      if (!chapters.length) {
+        try {
+          const url = CX.studentcourse + '?courseId=' + encodeURIComponent(c.courseId) + '&clazzid=' + encodeURIComponent(c.clazzId) + '&cpi=' + encodeURIComponent(c.cpi);
+          const r = await cxFetch(url, { timeout: 15000 }, jar);
+          const html = await r.text();
+          chapters = cxExtractChapters(html);
+        } catch (e) {
+          chapters = [];
+        }
+      }
+      chapterTotal += chapters.length;
+      const lines = ['【学习通】' + c.name, '教师：' + (c.teacher || '—'), 'courseId：' + c.courseId + '  clazzId：' + c.clazzId];
+      if (chapters.length) lines.push('章节目录：', ...chapters.map((t, i) => i + 1 + '. ' + t));
+      else lines.push('章节目录：本次未能解析到章节（可进学习通查看），课程信息已保存。');
+      lines.push('同步时间：' + new Date().toISOString().slice(0, 19).replace('T', ' '));
+      await pool.query(
+        "INSERT INTO materials(user_key, title, kind, content) VALUES($1,$2,'chaoxing-course',$3)",
+        [req.userKey, '【学习通】' + c.name, lines.join('\n')]
+      );
+      saved++;
+    }
+    // 同步后会话可能刷新了 Cookie，存回去
+    await cxSaveSession(req.userKey, jar);
+    res.json({ ok: true, courses: courses.length, chapters: chapterTotal, saved, message: '已同步 ' + saved + ' 门课，共 ' + chapterTotal + ' 个章节标题。' });
+  })
+);
+
+// 退出登录（删会话）
+app.post(
+  '/api/chaoxing/logout',
+  asyncHandler(async (req, res) => {
+    await cxClearSession(req.userKey);
+    res.json({ ok: true });
+  })
+);
+
+// ---------------- 错误处理 ----------------
+app.use((req, res) => res.status(404).json({ error: 'not_found', message: '接口不存在。' }));
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: 'server_error', message: err.message || '服务器出错。' });
+});
+
+// ---------------- 启动 ----------------
+async function start() {
+  await initDb();
+  const port = process.env.PORT || 3000;
+  app.listen(port, () => console.log(`[server] listening on ${port}`));
+}
+
+if (require.main === module) {
+  start().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  app,
+  initDb,
+  createPool,
+  LIBRARY,
+  cxExtractChapters,
+  parseSourceSections,
+  organizeHeuristic,
+  buildCollectedSubject,
+  nameMatches,
+  normName,
+};

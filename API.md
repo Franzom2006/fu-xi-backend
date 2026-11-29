@@ -1,0 +1,85 @@
+# 期末复习网站 · 云端后端 API（v1）
+
+基础地址：部署后形如 `https://fu-xi-backend.onrender.com`（以 Render 面板显示的为准）。
+公开版网站调这个地址；没配地址时网站只用浏览器 localStorage（本机模式）。
+
+## 身份
+v1 不做密码系统。首次使用调 `POST /api/users` 取昵称，服务端返回 `user_key`（UUID），
+浏览器存进 localStorage；之后所有个人接口都带请求头 `X-User-Key: <user_key>`。
+丢了 key = 丢了账号（可凭导出的备份 JSON 找回来，见导出接口）。
+
+## 公共库（只读）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | `{ok, db, time}` |
+| GET | `/` | 状态页 |
+| GET | `/api/library` | 8 科列表（id、名字、考试日期、章节数、题数） |
+| GET | `/api/library/:subjectId` | 某一科完整内容（章节、知识点、题）；每条知识点是 `{text, detail, summary}`（detail 3–6 句详细讲解，summary 一句话总结） |
+| 其它方法 | `/api/library/*`、`/api/public/*` | 一律 403 `read_only`（个人数据写不进公共库，防污染） |
+
+## 注册
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/users` | body `{nickname}`（必填，最多 50 字）→ `201 {user_key, nickname}` |
+
+## AI 出题（千问，Key 由用户在页面上填）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/ai/questions` | body `{subject_id, chapter_id?, count?, focus?, api_key}` → `{questions:[{id, type:"choice", stem, options, answer, explanation, source:"AI出题"}]}` |
+
+Key 不走环境变量：用户在公开版设置页/AI 出题页填千问 API Key，Key 只存在用户自己浏览器里（localStorage），每次出题请求随请求发来；后端只当次使用、不存 Key。没有 Key 时返回 `400 qwen_key_missing`，并提示去页面填 Key（附教程链接 https://developer.aliyun.com/article/1760197）。调用千问失败返回 `502` 并写明原因，绝不假装成功。出题按人卫教材口径，以本章知识点为范围；`count` 1–10，默认 5。
+
+## 输科目自动搜集 + 粘贴资料整理 + AI 旁问（千问，Key 由用户在页面上填）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/search/subject` | body `{subject, api_key?, force_web?}` → 按个人库 → 公共库 → 联网搜集的顺序返回。`origin` 为 `personal` / `library` / `web` / `none`；`match` 为 `exact`（同名）或 `related`（相关科，如搜“病理生理学”命中公共库《生理学》）；`subject` 为该科完整对象（章节、知识点、题）；`organized_by` 为 `qwen`（填了 Key 时 AI 整理）或 `heuristic`（没 Key 时规则整理：填空题挖空独立成词的术语）；`key_points` / `questions` 为搜集到的条数。`force_web: true` 时跳过公共库、直接联网搜集（用于 related 命中时用户仍要点名搜集原科目）。**后端不写个人设置**：搜集到的新科由页面写进 `customSubjects` 再走正常 settings 同步，避免和页面整存整取撞车。联网搜不到返回 `origin: 'none'` 并提示粘贴资料。 |
+| POST | `/api/search/organize` | body `{subject, text, api_key?}` → 把粘贴的资料（100–50000 字）整理成一科：章节、知识点（每条含 `text`/`detail`/`summary`）、选择题；返回 `{subject, organized_by, key_points, questions}`。填了 Key 走千问整理，没 Key 走规则整理。 |
+| POST | `/api/ai/ask` | body `{question, subject?, api_key}` → 千问答疑（辅导老师口径：先给结论、再讲为什么、最后留一道自测小题）。Key 必填（没 Key 返回 `400 qwen_key_missing`）；`subject` 可选，传了会附上该科最多 8 条知识点当上下文。返回 `{answer, summary, model: "qwen-turbo"}`。 |
+
+联网搜集用维基百科中文版（`zh.wikipedia.org`，免 Key）：先 `list=search` 找最相关词条，再取正文；章节按 `第X章 / 一、 / 1. / ##` 等标题切分，参考文献/参见/外部链接段丢弃；无标题时整篇作一章。Key 由用户在页面上填（localStorage），随请求发来、后端只当次使用不存；没 Key 时搜集和整理走规则版（填空题 + 知识点摘要），页面会提示“填 Key 后可让 AI 整理出更好的题目”。
+
+## 学习通直连（只取资料，不刷课、不答题、不碰考试）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/chaoxing/status` | `{logged_in, has_session}` |
+| POST | `/api/chaoxing/login` | body `{username, password}`；密码 AES 加密后调 passport2 登录，只用一次不存，只留会话 Cookie |
+| GET | `/api/chaoxing/qr` | 取登录二维码图 `{qr_image: "data:image/...;base64,...", expires_in: 180}` |
+| GET | `/api/chaoxing/qr/status` | 轮询扫码状态 `{status: "waiting" / "scanned" / "confirmed" / "expired"}` |
+| POST | `/api/chaoxing/cookie` | body `{cookie}`；先校验有效才存 |
+| POST | `/api/chaoxing/sync` | 拉课程列表 + 每门课章节目录，课件/大纲存进个人库（`kind='chaoxing-course'`），返回 `{courses, chapters, saved}` |
+| POST | `/api/chaoxing/logout` | 删除会话 |
+
+## 个人数据（都要 `X-User-Key`）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/me` | 本人信息 + 各类数据条数 |
+| GET | `/api/me/progress` | 复习计划打钩记录 `[{subject_id, chapter_id, done}]` |
+| PUT | `/api/me/progress` | body `{items:[{subject_id, chapter_id, done}]}`（一次最多 200 条） |
+| POST | `/api/me/attempts` | body `{question_id, subject_id, selected, correct}`；答错自动进错题本 |
+| GET | `/api/me/attempts?limit=100` | 最近刷题记录 |
+| GET | `/api/me/wrong` | 错题本 `[{question_id, subject_id}]` |
+| POST | `/api/me/wrong` | 手动加错题 |
+| DELETE | `/api/me/wrong/:questionId` | 从错题本移除 |
+| GET | `/api/me/materials` | 上传的资料列表（默认只给前 200 字预览；`?full=1` 给全文） |
+| GET | `/api/me/materials/:id` | 某篇资料全文 |
+| POST | `/api/me/materials` | body `{title, kind, content}`（kind 如 note / outline / paper；单篇最多 50 万字） |
+| DELETE | `/api/me/materials/:id` | 删资料 |
+| GET | `/api/me/settings` | 个人设置（复习计划配置等；含 examDates 考试日期覆盖、customSubjects 自加学科、planAnchor/planExam 排计划标记、dueDates 每条知识点到期日，随账号同步） |
+| PUT | `/api/me/settings` | body 为任意 JSON 对象，整存整取 |
+
+## 备份（一键导出 / 导入恢复）
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/me/export` | 下载全部个人数据（JSON 文件，浏览器直接保存）。**免费库 30 天过期前必须导出。** |
+| POST | `/api/me/import` | body 为导出文件的 JSON；先清空本账号现有个人数据再恢复（事务保证）。 |
+
+## 错误
+- `401 missing_user_key / unknown_user_key`：没带或错的 key。
+- `403 read_only`：想往公共库写。
+- `503 database_not_configured`：后端没配数据库，网站应退回本机模式（localStorage）。
+- `400`：参数不对（message 里写明原因）；`404`：不存在；`500`：服务器错。
+
+## 免费版限制（Render 官方文档，2026-11-28 核实）
+- Web Service 免费版：15 分钟没人访问会休眠，下次访问冷启动约 1 分钟；每月 750 免费实例小时。
+- PostgreSQL 免费版：256MB、1GB 存储上限；**创建后 30 天过期，过期后 14 天宽限期可升级，之后删除数据库和数据，无备份。**
+- 升级价格（仅作参考，不用现在买）：Web 服务常驻约 $7/月，数据库约 $6/月，合计约 $13/月。

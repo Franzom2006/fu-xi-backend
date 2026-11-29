@@ -1,0 +1,21 @@
+# Render Blueprint：期末复习网站云端后端（全部免费版）
+# 用法：在 Render 面板 New -> Blueprint，选包含本文件的 Git 仓库，Render 会按下面建好
+# 一个免费 Web Service + 一个免费 PostgreSQL。不要改 plan，改了就收费。
+services:
+  - type: web
+    name: fu-xi-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: fu-xi-db
+          property: connectionString
+
+databases:
+  - name: fu-xi-db
+    plan: free
