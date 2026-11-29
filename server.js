@@ -613,37 +613,13 @@ app.post(
       (focus ? '出题聚焦：' + focus + '。' : '') + scope +
       '\n要求：每道题 4 个选项，有且只有一个正确答案；题干清晰、选项之间有区分度；每道题附一句话解析（讲清为什么选这个）。' +
       '\n只返回一个 JSON 数组，不要任何其他文字，不要用代码块包裹。数组每项格式：{"stem": "题干", "options": ["A", "B", "C", "D"], "answer": 0, "explanation": "解析"}，其中 answer 是正确选项的下标（0-3）。';
-    const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 90000);
-    let r;
+    // 走 callQwen：429/5xx 自动退避重试，失败时给友好提示，不直接把 Qwen 原文丢给用户。
+    let content;
     try {
-      r = await fetch(QWEN_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify({
-          model: 'qwen-turbo',
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.7,
-          max_tokens: 4000,
-        }),
-        signal: ctrl.signal,
-      });
+      content = await callQwen(apiKey, [{ role: 'user', content: prompt }], { timeout: 90000, maxTokens: 4000 });
     } catch (e) {
-      clearTimeout(to);
-      return res.status(502).json({ error: 'ai_upstream_error', message: '调用 Qwen 失败（网络/超时）：' + (e && e.message ? e.message : '未知错误') });
+      return res.status(e.status || 502).json({ error: e.code || 'ai_upstream_error', message: e.message });
     }
-    clearTimeout(to);
-    if (!r.ok) {
-      const t = await r.text().catch(() => '');
-      return res.status(502).json({ error: 'ai_upstream_error', message: 'Qwen 返回 HTTP ' + r.status + '：' + t.slice(0, 300) });
-    }
-    let data;
-    try {
-      data = await r.json();
-    } catch (e) {
-      return res.status(502).json({ error: 'ai_bad_response', message: 'Qwen 返回的内容不是合法 JSON。' });
-    }
-    const content = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
     const questions = parseAiQuestions(content);
     if (!questions.length) {
       return res.status(502).json({ error: 'ai_bad_response', message: 'Qwen 返回的内容无法解析为题目，请重试。' });
@@ -677,54 +653,94 @@ const WIKI_ARTICLE = 'https://zh.wikipedia.org/wiki/';
 // 千问通用调用（新接口共用；/api/ai/questions 保持原样不动）
 async function callQwen(apiKey, messages, opts) {
   opts = opts || {};
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort(), opts.timeout || 60000);
-  let r;
-  try {
-    r = await fetch(QWEN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-      body: JSON.stringify({
-        model: opts.model || 'qwen-turbo',
-        messages,
-        temperature: opts.temperature != null ? opts.temperature : 0.7,
-        max_tokens: opts.maxTokens || 4000,
-      }),
-      signal: ctrl.signal,
-    });
-  } catch (e) {
+  // Qwen 429（限流）/5xx 时退避重试：免费 Key 的每分钟请求数很低，连续点几次就会 429。
+  // 尊重 Retry-After，没有时按 2s、5s、10s 退避，最多 3 次；重试仍失败才抛错。
+  const maxAttempts = 3;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), opts.timeout || 60000);
+    let r;
+    try {
+      r = await fetch(QWEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+        body: JSON.stringify({
+          model: opts.model || 'qwen-turbo',
+          messages,
+          temperature: opts.temperature != null ? opts.temperature : 0.7,
+          max_tokens: opts.maxTokens || 4000,
+        }),
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      clearTimeout(to);
+      lastErr = new Error('调用 Qwen 失败（网络/超时）：' + (e && e.message ? e.message : '未知错误'));
+      lastErr.status = 502;
+      lastErr.code = 'ai_upstream_error';
+      if (attempt < maxAttempts - 1) {
+        await sleep(2000 * (attempt + 1));
+        continue;
+      }
+      throw lastErr;
+    }
     clearTimeout(to);
-    const err = new Error('调用 Qwen 失败（网络/超时）：' + (e && e.message ? e.message : '未知错误'));
-    err.status = 502;
-    err.code = 'ai_upstream_error';
-    throw err;
-  }
-  clearTimeout(to);
-  if (!r.ok) {
+    if (r.ok) {
+      let data;
+      try {
+        data = await r.json();
+      } catch (e) {
+        const err = new Error('Qwen 返回的内容不是合法 JSON。');
+        err.status = 502;
+        err.code = 'ai_bad_response';
+        throw err;
+      }
+      const content =
+        data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+      if (!content) {
+        const err = new Error('Qwen 返回了空内容。');
+        err.status = 502;
+        err.code = 'ai_bad_response';
+        throw err;
+      }
+      return content;
+    }
+    // 非 200：读出错误体，429/5xx 可重试，其他直接抛。
     const t = await r.text().catch(() => '');
+    const retryAfter = parseRetryAfter(r.headers && r.headers.get ? r.headers.get('retry-after') : null);
+    if ((r.status === 429 || r.status >= 500) && attempt < maxAttempts - 1) {
+      const waitMs = retryAfter != null ? retryAfter : [2000, 5000, 10000][attempt] || 10000;
+      await sleep(waitMs);
+      continue;
+    }
+    if (r.status === 429) {
+      const err = new Error('千问请求太频繁（限流），请稍等一会儿再试。如果经常出现，说明这个 Key 的每分钟请求数已到上限。');
+      err.status = 429;
+      err.code = 'qwen_rate_limited';
+      throw err;
+    }
     const err = new Error('Qwen 返回 HTTP ' + r.status + '：' + t.slice(0, 300));
     err.status = 502;
     err.code = 'ai_upstream_error';
     throw err;
   }
-  let data;
-  try {
-    data = await r.json();
-  } catch (e) {
-    const err = new Error('Qwen 返回的内容不是合法 JSON。');
-    err.status = 502;
-    err.code = 'ai_bad_response';
-    throw err;
+  throw lastErr || new Error('调用 Qwen 失败。');
+}
+
+function parseRetryAfter(v) {
+  if (!v) return null;
+  const n = parseInt(String(v).trim(), 10);
+  if (!Number.isNaN(n) && n >= 0 && n <= 120) return n * 1000;
+  const d = Date.parse(v);
+  if (!Number.isNaN(d)) {
+    const ms = d - Date.now();
+    if (ms > 0 && ms <= 120000) return ms;
   }
-  const content =
-    data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
-  if (!content) {
-    const err = new Error('Qwen 返回了空内容。');
-    err.status = 502;
-    err.code = 'ai_bad_response';
-    throw err;
-  }
-  return content;
+  return null;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function parseJsonObject(text) {
