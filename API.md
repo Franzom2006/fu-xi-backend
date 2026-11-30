@@ -26,9 +26,27 @@ v2 加账号系统（一人一账号）：注册用昵称 + 手机号 + 密码�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/api/users` | body `{nickname}`（必填，最多 50 字）→ `201 {user_key, nickname}`（v1 老方式，仍可用） |
-| POST | `/api/auth/register` | 注册账号：body `{nickname, phone, password}` → `201 {user_key, nickname, login_name}`。手机号为 11 位大陆手机号，密码 6–64 位；手机号已注册过返回 `409 phone_taken` |
+| POST | `/api/auth/register` | 注册账号：body `{nickname, phone, password}` → `201 {user_key, nickname, login_name, recovery_code}`。手机号为 11 位大陆手机号，密码 6–64 位；手机号已注册过返回 `409 phone_taken`。`recovery_code` 是 16 位恢复码（分 4 组显示），只在注册这一次返回，页面要当场展示、让用户保存好；服务端只存它的 SHA-256 哈希 |
 | POST | `/api/auth/login` | 登录：body `{phone, password}` → `200 {user_key, nickname, login_name}`。手机号或密码不对返回 `401 invalid_credentials`（不透露手机号是否注册过）；同一手机号连续输错 5 次锁 15 分钟，返回 `429 too_many_attempts` |
-| POST | `/api/auth/bind` | 给现有账号绑定手机号 + 密码（需 `X-User-Key`）：body `{phone, password}` → `200 {ok, login_name}`。已绑定过返回 `400 already_bound`；手机号被别的账号占了返回 `409 phone_taken` |
+| POST | `/api/auth/recover` | 找回密码：body `{phone, recovery_code, new_password}` → `200 {ok, user_key, nickname, recovery_code}`（直接登录，并换发新恢复码，旧码作废）。恢复码错返回 `401 invalid_recovery`（不透露手机号是否注册过）；同一手机号连续错 5 次锁 15 分钟。没有短信找回，恢复码是唯一自助找回路；丢了恢复码又登不上去的账号没有自助找回办法，只能找管理员 |
+| POST | `/api/auth/recovery-code` | 登录态下重新生成恢复码（需 `X-User-Key`）→ `200 {ok, recovery_code}`（明文只给这一次，旧码立即作废）。上线前已注册、没领过恢复码的用户，在账号页调这个领一个 |
+| POST | `/api/auth/change-password` | 登录态下改密码（需 `X-User-Key`）：body `{current_password, new_password}` → `200 {ok}`。当前密码不对返回 `401 invalid_credentials`；新密码 6–64 位 |
+| POST | `/api/auth/bind` | 给现有账号绑定手机号 + 密码（需 `X-User-Key`）：body `{phone, password}` → `200 {ok, login_name}`。已绑定过返回 `400 already_bound`；手机号被别的账号占了返回 `409 phone_taken`。绑定时如果该账号还没有恢复码，会补发一个并随返回给一次（`recovery_code` 字段） |
+
+## 管理员（认领制）
+管理员管账号，不看学习内容：列表只给昵称、手机号、注册时间、锁定状态和各类数据条数，不返回任何人的资料正文、错题详情、密码哈希、恢复码哈希和完整 `user_key`。认领码是 24 位（去掉易混字符），服务端只存它的 SHA-256 哈希，明文只在首次交付时人工转交；认领时设管理员密码（bcrypt，8–64 位）。管理员 token 是随机 UUID，只存哈希，有效期 7 天，之后所有管理接口带请求头 `X-Admin-Key: <token>`。认领连续错 5 次、管理员登录连续错 5 次都锁 15 分钟。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/admin/status` | `{setup: boolean}`：管理员是否已认领 |
+| POST | `/api/admin/setup` | 认领：body `{code, password}` → `201 {ok, admin_token}`。已认领过返回 `403 admin_exists`；认领码错返回 `401 invalid_setup_code` |
+| POST | `/api/admin/login` | 管理员登录：body `{password}` → `200 {ok, admin_token}`。密码错返回 `401 invalid_credentials`；还没认领返回 `403 admin_not_setup` |
+| POST | `/api/admin/logout` | 吊销当前 token → `200 {ok}` |
+| GET | `/api/admin/stats` | `{users, locked_users, materials}` |
+| GET | `/api/admin/users?limit&offset` | 用户列表（默认 50 条）：每行 `{id, nickname, login_name, created_at, locked_until, failed_attempts, has_recovery_code, counts: {materials, progress, wrong, shares}}`；`id` 是整数管理号，不是 `user_key` |
+| POST | `/api/admin/users/:id/unlock` | 解锁（清锁定 + 失败次数）→ `200 {ok}` |
+| POST | `/api/admin/users/:id/reset-password` | 管理员帮人重设密码：body `{new_password}`（6–64 位）→ `200 {ok}`，并清锁定。没绑定手机号的账号返回 `400 no_phone` |
+| POST | `/api/admin/users/:id/recovery-code` | 给该用户发一个新恢复码 → `200 {ok, recovery_code}`（明文只给这一次） |
+| DELETE | `/api/admin/users/:id` | 删账号及全部个人数据（进度、刷题、错题、资料、设置、分享码、学习通会话，事务内完成）→ `200 {ok}` |
 
 ## 学科分享码
 | 方法 | 路径 | 说明 |
