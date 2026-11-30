@@ -2,6 +2,9 @@
 // 用法：npm install && npm test
 'use strict';
 process.env.USE_PG_MEM = '1';
+// 管理员认领码的测试覆盖值：只覆盖本地测试进程的哈希，
+// 真实认领码明文绝不在任何文件里；生产环境不设该变量时用内置哈希。
+process.env.ADMIN_SETUP_CODE = 'TESTADMNSETUPCDE23456789';
 const { app, initDb } = require('./server.js');
 
 const BASE = 'http://127.0.0.1:3456';
@@ -205,6 +208,138 @@ async function req(method, path, body, headers) {
     check('library unchanged after share/redeem', r.data.subjects.length === 8 && r.data.subjects.reduce((n, s) => n + s.question_count, 0) === 401, r.data.subjects.length);
     r = await req('POST', '/api/share/redeem', {}, HB);
     check('redeem empty code -> 400', r.status === 400 && r.data.error === 'bad_code', r.data.error);
+
+    // ---- 账号找回（恢复码）----
+    const RC_RE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
+    r = await req('POST', '/api/auth/register', { nickname: '找回同学', phone: '13800000021', password: 'pass1234' });
+    check('register returns recovery code', r.status === 201 && RC_RE.test(r.data.recovery_code || ''), r.data.recovery_code);
+    const recCode1 = r.data.recovery_code;
+    const keyR = r.data.user_key;
+    const HR = { 'X-User-Key': keyR };
+    r = await req('POST', '/api/auth/login', { phone: '13800000021', password: 'pass1234' });
+    check('login before recover ok', r.status === 200 && r.data.user_key === keyR, r.status);
+    r = await req('POST', '/api/auth/recover', { phone: '13800000021', recovery_code: 'AAAA-AAAA-AAAA-AAAA', new_password: 'newpass99' });
+    check('recover wrong code -> 401', r.status === 401 && r.data.error === 'invalid_recovery', r.data.error);
+    r = await req('POST', '/api/auth/recover', { phone: '13800000021', recovery_code: recCode1, new_password: 'newpass99' });
+    check('recover ok returns key + new code', r.status === 200 && r.data.user_key === keyR && RC_RE.test(r.data.recovery_code || '') && r.data.recovery_code !== recCode1, r.data.recovery_code);
+    const recCode2 = r.data.recovery_code;
+    r = await req('POST', '/api/auth/login', { phone: '13800000021', password: 'pass1234' });
+    check('old password dead after recover', r.status === 401, r.status);
+    r = await req('POST', '/api/auth/login', { phone: '13800000021', password: 'newpass99' });
+    check('new password works after recover', r.status === 200 && r.data.user_key === keyR, r.status);
+    r = await req('POST', '/api/auth/recover', { phone: '13800000021', recovery_code: recCode1, new_password: 'otherpass99' });
+    check('used recovery code dead -> 401', r.status === 401 && r.data.error === 'invalid_recovery', r.data.error);
+    r = await req('POST', '/api/auth/recovery-code', {}, HR);
+    check('regenerate recovery code', r.status === 200 && RC_RE.test(r.data.recovery_code || '') && r.data.recovery_code !== recCode2, r.data.recovery_code);
+    const recCode3 = r.data.recovery_code;
+    r = await req('POST', '/api/auth/recover', { phone: '13800000021', recovery_code: recCode2, new_password: 'otherpass99' });
+    check('pre-regenerate code dead -> 401', r.status === 401, r.status);
+    r = await req('POST', '/api/auth/change-password', { current_password: 'wrongpass', new_password: 'changed99' }, HR);
+    check('change password wrong current -> 401', r.status === 401 && r.data.error === 'invalid_credentials', r.data.error);
+    r = await req('POST', '/api/auth/change-password', { current_password: 'newpass99', new_password: 'changed99' }, HR);
+    check('change password ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('POST', '/api/auth/login', { phone: '13800000021', password: 'changed99' });
+    check('login with changed password ok', r.status === 200 && r.data.user_key === keyR, r.status);
+    // 找回限流：专用号连续错 5 次后锁 15 分钟
+    await req('POST', '/api/auth/register', { nickname: '找回限流号', phone: '13800000022', password: 'pass1234' });
+    for (let i = 0; i < 5; i++) {
+      r = await req('POST', '/api/auth/recover', { phone: '13800000022', recovery_code: 'AAAA-AAAA-AAAA-AAAA', new_password: 'newpass99' });
+      check('recover lockout attempt ' + (i + 1) + (i < 4 ? ' -> 401' : ' -> 429'), i < 4 ? r.status === 401 : r.status === 429, r.status);
+    }
+    r = await req('POST', '/api/auth/recover', { phone: '13800000022', recovery_code: 'AAAA-AAAA-AAAA-AAAA', new_password: 'newpass99' });
+    check('recover lockout 6th -> 429', r.status === 429 && r.data.error === 'too_many_attempts', r.data.error);
+
+    // ---- 管理员 ----
+    const ADMIN_CODE = 'TESTADMNSETUPCDE23456789';
+    r = await req('GET', '/api/admin/status');
+    check('admin status not setup', r.status === 200 && r.data.setup === false, r.data);
+    r = await req('POST', '/api/admin/setup', { code: 'AAAAAAAAAAAAAAAAAAAAAAAA', password: 'adminpass99' });
+    check('admin setup wrong code -> 401', r.status === 401 && r.data.error === 'invalid_setup_code', r.data.error);
+    r = await req('POST', '/api/admin/setup', { code: ADMIN_CODE, password: 'short' });
+    check('admin setup short password -> 400', r.status === 400 && r.data.error === 'bad_password', r.data.error);
+    r = await req('POST', '/api/admin/setup', { code: ADMIN_CODE, password: 'adminpass99' });
+    check('admin setup ok', r.status === 201 && r.data.admin_token, r.data.ok);
+    const adminToken = r.data.admin_token;
+    const HADM = { 'X-Admin-Key': adminToken };
+    r = await req('POST', '/api/admin/setup', { code: ADMIN_CODE, password: 'adminpass99' });
+    check('admin setup twice -> 403', r.status === 403 && r.data.error === 'admin_exists', r.data.error);
+    r = await req('GET', '/api/admin/status');
+    check('admin status setup true', r.status === 200 && r.data.setup === true, r.data);
+    r = await req('GET', '/api/admin/users');
+    check('admin users no token -> 401', r.status === 401, r.status);
+    r = await req('GET', '/api/admin/users', undefined, { 'X-Admin-Key': 'bad-token' });
+    check('admin users bad token -> 401', r.status === 401, r.status);
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    check('admin users list', r.status === 200 && Array.isArray(r.data.users) && r.data.total === r.data.users.length, r.data.total);
+    const leak = JSON.stringify(r.data);
+    check('admin users list leaks nothing', !leak.includes('password_hash') && !leak.includes('recovery_code_hash') && !leak.includes('user_key'), 'leak?');
+    const rowA = r.data.users.find((u) => u.login_name === '13800000001');
+    check('admin user row shape', !!rowA && typeof rowA.id === 'number' && rowA.nickname === '账号同学' && rowA.has_recovery_code === true && rowA.counts && typeof rowA.counts.materials === 'number', rowA);
+    r = await req('GET', '/api/admin/stats', undefined, HADM);
+    check('admin stats', r.status === 200 && typeof r.data.users === 'number' && typeof r.data.locked_users === 'number' && typeof r.data.materials === 'number', r.data);
+    // 解锁：先把一个号锁了，再由管理员解开
+    await req('POST', '/api/auth/register', { nickname: '待解锁', phone: '13800000023', password: 'pass1234' });
+    for (let i = 0; i < 5; i++) await req('POST', '/api/auth/login', { phone: '13800000023', password: 'wrongpass' });
+    r = await req('POST', '/api/auth/login', { phone: '13800000023', password: 'pass1234' });
+    check('user locked before unlock', r.status === 429, r.status);
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    const rowLocked = r.data.users.find((u) => u.login_name === '13800000023');
+    check('locked row shows locked_until', !!rowLocked && !!rowLocked.locked_until && rowLocked.failed_attempts === 5, rowLocked);
+    r = await req('POST', '/api/admin/users/' + rowLocked.id + '/unlock', {}, HADM);
+    check('admin unlock ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('POST', '/api/auth/login', { phone: '13800000023', password: 'pass1234' });
+    check('login works after unlock', r.status === 200, r.status);
+    // 管理员重设密码（同学 C）
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    const rowC = r.data.users.find((u) => u.login_name === '13800000013');
+    r = await req('POST', '/api/admin/users/' + rowC.id + '/reset-password', { new_password: 'newpass99' }, HADM);
+    check('admin reset password ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('POST', '/api/auth/login', { phone: '13800000013', password: 'pass1234' });
+    check('old password dead after admin reset', r.status === 401, r.status);
+    r = await req('POST', '/api/auth/login', { phone: '13800000013', password: 'newpass99' });
+    check('new password works after admin reset', r.status === 200, r.status);
+    // 管理员发恢复码（同学 B）并用它找回
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    const rowB = r.data.users.find((u) => u.login_name === '13800000012');
+    r = await req('POST', '/api/admin/users/' + rowB.id + '/recovery-code', {}, HADM);
+    check('admin issue recovery code', r.status === 200 && RC_RE.test(r.data.recovery_code || ''), r.data.recovery_code);
+    r = await req('POST', '/api/auth/recover', { phone: '13800000012', recovery_code: r.data.recovery_code, new_password: 'bpass9999' });
+    check('recover with admin-issued code ok', r.status === 200 && r.data.user_key === keyB, r.status);
+    r = await req('POST', '/api/auth/login', { phone: '13800000012', password: 'bpass9999' });
+    check('login with admin-recovered password ok', r.status === 200, r.status);
+    // 删账号：数据一起清掉
+    r = await req('POST', '/api/auth/register', { nickname: '待删除', phone: '13800000024', password: 'pass1234' });
+    const keyDel = r.data.user_key;
+    const HDel = { 'X-User-Key': keyDel };
+    await req('PUT', '/api/me/progress', { items: [{ subject_id: 'immunology', chapter_id: 'imm-01', done: true }] }, HDel);
+    await req('POST', '/api/me/materials', { title: '删前笔记', kind: 'note', content: 'x' }, HDel);
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    const totalBefore = r.data.total;
+    const rowDel = r.data.users.find((u) => u.login_name === '13800000024');
+    check('to-delete row has data', !!rowDel && rowDel.counts.progress === 1 && rowDel.counts.materials === 1, rowDel);
+    r = await req('DELETE', '/api/admin/users/' + rowDel.id, undefined, HADM);
+    check('admin delete ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('GET', '/api/me', undefined, HDel);
+    check('deleted user key dead -> 401', r.status === 401, r.status);
+    r = await req('GET', '/api/admin/users', undefined, HADM);
+    check('total decreased after delete', r.data.total === totalBefore - 1 && !r.data.users.some((u) => u.login_name === '13800000024'), r.data.total);
+    // 管理员登录 / 退出
+    r = await req('POST', '/api/admin/login', { password: 'wrongpass' });
+    check('admin login wrong -> 401', r.status === 401 && r.data.error === 'invalid_credentials', r.data.error);
+    r = await req('POST', '/api/admin/login', { password: 'adminpass99' });
+    check('admin login ok', r.status === 200 && r.data.admin_token, r.data.ok);
+    const adminToken2 = r.data.admin_token;
+    r = await req('POST', '/api/admin/logout', {}, { 'X-Admin-Key': adminToken2 });
+    check('admin logout ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('GET', '/api/admin/users', undefined, { 'X-Admin-Key': adminToken2 });
+    check('logged-out token dead -> 401', r.status === 401, r.status);
+    // 管理员登录限流放最后（全局锁，锁了之后同进程没法再登录）
+    for (let i = 0; i < 5; i++) {
+      r = await req('POST', '/api/admin/login', { password: 'wrongpass' });
+      check('admin login lockout attempt ' + (i + 1) + (i < 4 ? ' -> 401' : ' -> 429'), i < 4 ? r.status === 401 : r.status === 429, r.status);
+    }
+    r = await req('POST', '/api/admin/login', { password: 'adminpass99' });
+    check('admin locked even with right password -> 429', r.status === 429, r.status);
 
     // 导出 + 导入
     r = await req('GET', '/api/me/export', undefined, H);
