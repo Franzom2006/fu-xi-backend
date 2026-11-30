@@ -640,7 +640,8 @@ app.post(
 
 // ---------------- 输科目自动搜集 + AI 旁问 ----------------
 // 搜集顺序（与站内版一致）：先查个人库（本账号自加学科），再查公共库（内置 8 科），
-// 都没有才联网搜集（中文维基百科，免费、无 Key），整理后由页面写进自加学科（随账号同步）。
+// 都没有才联网搜集（中文维基百科 + A+医学百科，免费、无 Key；多查询词变体、
+// 标题相关性打分、正文门槛，见 collectWebSubject），整理后由页面写进自加学科（随账号同步）。
 // 整理分两种：填了千问 Key 就用千问整理成知识点 + 选择题；没填 Key 就用规则整理
 // （章节拆知识点 + 完形填空式选择题），返回里标明 organized_by，页面会提示填 Key 可出更好的题。
 // 粘贴资料整理：同一套整理逻辑，来源是用户自己粘贴的文字。
@@ -787,15 +788,221 @@ async function wikiGet(url) {
   }
   return null;
 }
-async function wikiSearchSubject(name) {
-  const q = encodeURIComponent(name);
+// ---------------- 联网搜集：多源并行 + 查询词变体 + 标题相关性打分 ----------------
+// 背景（2026-11-30 实测 26 个真实科目名）：旧版只用中文维基百科、单次精确查询、
+// 取第一个命中——命中率虽 100%，但 2 个完全搜错（诊断学→中医诊断学、麻醉生理学→
+// 针刺麻醉），6 个只剩泛化父条目（局部/系统解剖学→解剖学），6 个正文是 150–370 字
+// 的短 stub、规则整理出 0 道题。新流程：
+//   1）查询词变体（精确 → 去课程编号后缀 → 去“医学”前缀 → 上级学科），窄→宽依次试；
+//   2）每组变体取维基搜索前 5 命中，按标题相关性打分（精确/包含/字重叠；标题前缀是
+//      另一学科时扣分，如“中医/针刺”），低于阈值弃用；
+//   3）与 A+医学百科（直接按标题取页，404=无此条目）并行；
+//   4）正文过相关性门槛（正文含查询词的二字片段）才可用；按标题分取最优，
+//      最优正文是短 stub（<800 字）时把另一源正文拼接补充。
+// Bing/DDG/百度百科在当前出口均不可用（Bing 返回无关结果、DDG 出人机验证、
+// 百度 403），故不接入；如出口变化再评估。
+const WIKI_MIN_SCORE = 60;
+const WIKI_THIN_CHARS = 800;
+// 标题前缀是这些词时，说明是另一学科/流派的条目（如 中医诊断学 之于 诊断学）
+const DISCIPLINE_PREFIX = ['中医', '西医', '针刺', '藏医', '蒙医', '维医', '兽医', '民间', '古代', '影像', '超声', '放射'];
+const GENERIC_PREFIX = ['临床', '现代', '基础', '实用', '简明', '新编'];
+// 医学/通识领域常见繁简字（只用于比较打分，不改存量标题）
+const TRAD_TO_SIMP = {
+  '醫': '医', '學': '学', '診': '诊', '斷': '断', '兒': '儿', '婦': '妇', '產': '产',
+  '頭': '头', '頸': '颈', '臨': '临', '檢': '检', '視': '视', '覺': '觉', '體': '体',
+  '係': '系', '關': '关', '節': '节', '臟': '脏', '腦': '脑', '術': '术', '藥': '药',
+  '劑': '剂', '療': '疗', '衛': '卫', '護': '护', '號': '号', '對': '对', '發': '发',
+  '現': '现', '實': '实', '驗': '验', '應': '应', '廣': '广', '門': '门', '開': '开',
+  '長': '长', '間': '间', '內': '内', '來': '来', '時': '时', '個': '个', '會': '会',
+  '後': '后', '為': '为', '與': '与', '從': '从', '說': '说', '讀': '读', '書': '书',
+  '業': '业', '專': '专', '級': '级', '處': '处', '機': '机', '歷': '历', '達': '达',
+  '獻': '献', '導': '导', '纖': '纤', '維': '维', '壓': '压', '測': '测', '類': '类',
+  '態': '态', '變': '变', '適': '适', '選': '选', '擇': '择', '徵': '征', '傳': '传',
+  '染': '染', '預': '预', '防': '防', '數': '数', '據': '据', '統': '统', '計': '计',
+};
+function simNorm(s) {
+  return String(s || '')
+    .split('')
+    .map((ch) => TRAD_TO_SIMP[ch] || ch)
+    .join('')
+    .replace(/[\s　·•\-—_]+/g, '');
+}
+// 标题与查询词的相关性分（0–100）：精确 100；互相包含 85；字重叠 ≥一半 40–80；
+// 前缀是另一学科扣 30（如 中医诊断学），是通用词（临床）加 5。
+function scoreWikiTitle(title, query) {
+  const t = simNorm(title);
+  const q = simNorm(query);
+  if (!t || !q) return 0;
+  if (t === q) return 100;
+  const tHasQ = t.indexOf(q) >= 0;
+  const qHasT = q.indexOf(t) >= 0;
+  if (tHasQ || qHasT) {
+    // 查询词包含的标题只有 2 个字时（如 科学 之于 儿科学）不算命中：太泛，
+    // 否则它会挤掉真正相关的条目（小兒科）。
+    if (qHasT && t.length <= 2) return 40;
+    let score = 85;
+    const rest = tHasQ ? t.slice(0, t.indexOf(q)) + t.slice(t.indexOf(q) + q.length) : '';
+    if (rest && DISCIPLINE_PREFIX.some((w) => rest.indexOf(w) >= 0)) score -= 30;
+    if (rest && GENERIC_PREFIX.some((w) => rest.indexOf(w) >= 0)) score += 5;
+    return Math.max(0, Math.min(score, 100));
+  }
+  const qChars = [...new Set(q.split(''))];
+  let overlap = 0;
+  for (const ch of qChars) if (t.indexOf(ch) >= 0) overlap++;
+  const ratio = qChars.length ? overlap / qChars.length : 0;
+  if (ratio < 0.5) return 0;
+  return Math.round(40 + 40 * ratio);
+}
+// 查询词变体（窄→宽）：精确 → 去课程编号后缀（A/B/Ⅰ/Ⅱ）→ 去“医学”前缀 → 上级学科。
+function buildSubjectVariants(subject) {
+  const out = [];
+  const push = (v) => {
+    v = String(v || '').trim();
+    if (v && v.length >= 2 && !out.includes(v)) out.push(v);
+  };
+  push(subject);
+  push(
+    subject
+      .replace(/[A-Z0-9ⅠⅡⅢⅣⅤ]+$/, '')
+      .replace(/（[上下]）$/, '')
+      .replace(/[（(][上下][）)]$/, '')
+  );
+  if (subject.startsWith('医学') && subject.length > 4) push(subject.slice(2));
+  if (/生理学$/.test(subject) && subject.length >= 5) push(subject.slice(0, -3) + '学');
+  if (/解剖学$/.test(subject) && subject.length > 3) push('解剖学');
+  return out.slice(0, 4);
+}
+// 正文相关性门槛：正文前 3000 字里出现查询词的任意二字片段才算对得上。
+// （标题打分是主防线；这道是第二道，防止标题擦边但正文完全无关。）
+function textRelevanceGate(text, subject) {
+  const q = simNorm(subject);
+  if (q.length < 2) return true;
+  const hay = simNorm(String(text || '').slice(0, 3000));
+  for (let i = 0; i + 2 <= q.length; i++) {
+    if (hay.indexOf(q.slice(i, i + 2)) >= 0) return true;
+  }
+  return false;
+}
+async function wikiSearchRanked(query) {
+  const q = encodeURIComponent(query);
   const d = await wikiGet(
     WIKI_API + '?action=query&list=search&srsearch=' + q + '&format=json&srlimit=5&utf8=1&variant=zh-cn'
   );
   const hits = (d && d.query && d.query.search) || [];
-  const good = hits.filter((h) => h && h.ns === 0 && h.title);
-  if (!good.length) return null;
-  return good[0].title;
+  return hits
+    .filter((h) => h && h.ns === 0 && h.title)
+    .map((h) => ({ title: h.title, score: scoreWikiTitle(h.title, query) }))
+    .sort((a, b) => b.score - a.score);
+}
+// 维基路径：变体依次试，每组取打分最高的命中（≥阈值），正文过门槛才算搜到。
+async function wikiPickCandidate(subject) {
+  for (const v of buildSubjectVariants(subject)) {
+    const ranked = await wikiSearchRanked(v);
+    for (const hit of ranked.slice(0, 3)) {
+      if (hit.score < WIKI_MIN_SCORE) break;
+      const text = await wikiExtract(hit.title);
+      if (text && text.length >= 100 && textRelevanceGate(text, subject)) {
+        return {
+          title: hit.title,
+          text,
+          url: WIKI_ARTICLE + encodeURIComponent(hit.title.replace(/ /g, '_')),
+          score: hit.score,
+          source: '维基百科',
+        };
+      }
+    }
+  }
+  return null;
+}
+// ---------------- A+医学百科（第二联网源） ----------------
+// 直接按标题取页：200=有此条目，404=无。取 bodyContent 内正文，截到
+// “出自A+醫學百科”之前，去掉导航/留言区；正文 <200 字视为无可用内容。
+const APLUS_ARTICLE = 'https://cht.a-hospital.com/w/';
+const APLUS_JUNK_LINE = /^(跳轉到|導航|搜索|A\+醫學百科|個人工具|登入|建立新賬號|討論|檢視|編輯|歷史|列印|更多|分類|1個分類|以下是|醫學電子書|（重定向自|重定向自)/;
+// A+医学百科很多科目页只是电子书目录（章节标题列表、没有正文句子），
+// 规则整理需要 12–120 字的完整句子才能出知识点和填空题；目录页 0 句，
+// 必须判为无可用内容，否则会挤掉有正文的维基条目。
+function aplusHasProse(text) {
+  return splitSentences(text).length >= 2;
+}
+async function aplusFetch(title) {
+  const url = APLUS_ARTICLE + encodeURIComponent(title);
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': WIKI_UA }, signal: ctrl.signal });
+    if (!r.ok) return null;
+    const html = await r.text();
+    const start = html.indexOf('id="bodyContent"');
+    if (start < 0) return null;
+    let seg = html.slice(html.indexOf('>', start) + 1);
+    for (const marker of ['出自A+醫學百科', '更多醫學百科條目', '關於「']) {
+      const i = seg.indexOf(marker);
+      if (i > 0) seg = seg.slice(0, i);
+    }
+    // 块级标签断行、行内标签直接去掉（否则句子会被链接切碎成单字行）；
+    // 再去掉导航/目录提示等 junk 行。
+    let text = seg
+      .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/g, ' ')
+      .replace(/<\/(p|li|h[1-6]|div|tr|ul|ol|table)>/gi, '\n')
+      .replace(/<br[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+    text = text
+      .split('\n')
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => s && !APLUS_JUNK_LINE.test(s))
+      .join('\n');
+    // 最短 60 字 + 至少 2 句完整句子：局部解剖學这类短定义条目正文只有 78 字，
+    // 但 2 句都是有效定义，不能因长度一刀切；目录页 0 句已被 prose 检查挡掉。
+    if (!text || text.length < 60 || !aplusHasProse(text)) return null;
+    return { title, text: text.slice(0, 8000), url, source: 'A+医学百科' };
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(to);
+  }
+}
+// 联网搜集总入口：维基与 A+ 并行；按标题分取最优，最优正文是短 stub 时拼接另一源补充。
+async function collectWebSubject(subject) {
+  const variants = buildSubjectVariants(subject);
+  const [wiki, aplus] = await Promise.all([
+    wikiPickCandidate(subject),
+    (async () => {
+      for (const v of variants.slice(0, 2)) {
+        const hit = await aplusFetch(v);
+        // A+ 是按标题直取，分也要按“取到的标题与科目名的相关性”算：
+        // 用变体“解剖学”取到的通用页不能冒充 100 分的“局部解剖学”。
+        if (hit && textRelevanceGate(hit.text, subject)) {
+          hit.score = scoreWikiTitle(v, subject);
+          return hit;
+        }
+      }
+      return null;
+    })(),
+  ]);
+  const cands = [];
+  if (wiki) cands.push(wiki);
+  if (aplus) cands.push(aplus);
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.score - a.score || b.text.length - a.text.length);
+  const main = cands[0];
+  let text = main.text;
+  const others = cands.slice(1).filter((c) => c.text && c.text.length >= 200);
+  if (main.text.length < WIKI_THIN_CHARS && others.length) {
+    text = main.text + '\n\n' + others.map((c) => c.text).join('\n\n');
+  }
+  return {
+    text: text.slice(0, 12000),
+    title: main.title,
+    source: main.source,
+    sources: cands.map((c) => ({ title: c.title, url: c.url })),
+  };
 }
 async function wikiExtract(title) {
   const t = encodeURIComponent(title);
@@ -1181,15 +1388,16 @@ app.post(
         });
       }
     }
-    // 3. 联网搜集（中文维基百科）
-    const title = await wikiSearchSubject(subject);
-    if (!title) {
+    // 3. 联网搜集（维基百科 + A+医学百科，多变体 + 标题打分 + 正文门槛）
+    const collected = await collectWebSubject(subject);
+    if (!collected) {
       return res.json({
         origin: 'none',
         message: '网上没搜到《' + subject + '》的相关内容。可以换个名字再试，或把手头的大纲/笔记粘贴进来整理入库。',
       });
     }
-    const text = await wikiExtract(title);
+    const title = collected.title;
+    const text = collected.text;
     if (!text || text.length < 100) {
       return res.json({
         origin: 'none',
@@ -1210,13 +1418,13 @@ app.post(
       }
     }
     if (!organized) organized = organizeHeuristic(subject, sections);
-    const subj = buildCollectedSubject(subject, organized, '网络搜集（维基百科：' + title + '）');
+    const subj = buildCollectedSubject(subject, organized, '网络搜集（' + collected.source + '：' + title + '）');
     res.json({
       origin: 'web',
       subject: subj,
       organized_by: organizedBy,
       qwen_error: qwenError || undefined,
-      sources: [{ title, url: WIKI_ARTICLE + encodeURIComponent(title.replace(/ /g, '_')) }],
+      sources: collected.sources,
       key_points: subj.chapters.reduce((n, c) => n + c.key_points.length, 0),
       questions: subj.chapters.reduce((n, c) => n + c.questions.length, 0),
       message:
@@ -1921,4 +2129,8 @@ module.exports = {
   buildCollectedSubject,
   nameMatches,
   normName,
+  buildSubjectVariants,
+  scoreWikiTitle,
+  textRelevanceGate,
+  collectWebSubject,
 };

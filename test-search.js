@@ -10,6 +10,9 @@ const {
   organizeHeuristic,
   buildCollectedSubject,
   nameMatches,
+  buildSubjectVariants,
+  scoreWikiTitle,
+  textRelevanceGate,
 } = require('./server.js');
 
 const BASE = 'http://127.0.0.1:3457';
@@ -112,6 +115,49 @@ check('nameMatches contains', nameMatches('生理学', '生理') === true, nameM
 check('nameMatches no match', nameMatches('生理学', '解剖学') === false, nameMatches('生理学', '解剖学'));
 check('nameMatches 1-char no contains', nameMatches('生理学', '学') === false, nameMatches('生理学', '学'));
 
+// ---------- 纯函数：查询词变体 ----------
+// 生物化学A 去课程编号后缀；麻醉生理学 放宽到上级学科 麻醉学；医学文献检索 去“医学”前缀。
+check(
+  'variants 生物化学A -> 生物化学',
+  buildSubjectVariants('生物化学A').includes('生物化学'),
+  buildSubjectVariants('生物化学A')
+);
+check(
+  'variants 麻醉生理学 -> 麻醉学',
+  buildSubjectVariants('麻醉生理学').includes('麻醉学'),
+  buildSubjectVariants('麻醉生理学')
+);
+check(
+  'variants 医学文献检索 -> 文献检索',
+  buildSubjectVariants('医学文献检索').includes('文献检索'),
+  buildSubjectVariants('医学文献检索')
+);
+check('variants 组织学 stays single', buildSubjectVariants('组织学').length === 1, buildSubjectVariants('组织学'));
+
+// ---------- 纯函数：标题相关性打分 ----------
+// 诊断学：临床诊断学 应高于 中医诊断学（前缀是另一学科要扣分）；
+// 麻醉生理学：针刺麻醉 低于阈值 60（字重叠不足一半）；局部解剖学：解剖学 可接受（≥60）。
+check(
+  'score 临床诊断学 > 中医诊断学',
+  scoreWikiTitle('临床诊断学', '诊断学') > scoreWikiTitle('中医诊断学', '诊断学'),
+  { lin: scoreWikiTitle('临床诊断学', '诊断学'), zhong: scoreWikiTitle('中医诊断学', '诊断学') }
+);
+check('score 临床诊断学 >= 60', scoreWikiTitle('临床诊断学', '诊断学') >= 60, scoreWikiTitle('临床诊断学', '诊断学'));
+check('score 针刺麻醉 < 60', scoreWikiTitle('针刺麻醉', '麻醉生理学') < 60, scoreWikiTitle('针刺麻醉', '麻醉生理学'));
+check('score 科学 for 儿科学 < 60（2字泛标题不算命中）', scoreWikiTitle('科学', '儿科学') < 60, scoreWikiTitle('科学', '儿科学'));
+check('score 小兒科 for 儿科学 >= 60', scoreWikiTitle('小兒科', '儿科学') >= 60, scoreWikiTitle('小兒科', '儿科学'));
+check('score 解剖学 for 局部解剖学 >= 60', scoreWikiTitle('解剖学', '局部解剖学') >= 60, scoreWikiTitle('解剖学', '局部解剖学'));
+check('score exact 100', scoreWikiTitle('组织学', '组织学') === 100, scoreWikiTitle('组织学', '组织学'));
+check(
+  'score 繁简同一标题',
+  scoreWikiTitle('醫學文獻', '医学文献检索') >= 60,
+  scoreWikiTitle('醫學文獻', '医学文献检索')
+);
+
+// ---------- 纯函数：正文相关性门槛 ----------
+check('gate 相关正文通过', textRelevanceGate('麻醉生理学是研究麻醉药理的学科。', '麻醉生理学') === true);
+check('gate 无关正文不通过', textRelevanceGate('今天天气很好，适合出去散步。', '麻醉生理学') === false);
+
 // ---------- 联网实测 ----------
 (async () => {
   await initDb();
@@ -155,6 +201,24 @@ check('nameMatches 1-char no contains', nameMatches('生理学', '学') === fals
       }
     } catch (e) {
       skip('live search 组织学', '网络不通：' + e.message);
+    }
+
+    // 端到端：标题打分纠正——诊断学 不应再命中 中医诊断学，应命中 临床诊断学
+    try {
+      r = await req('POST', '/api/search/subject', { subject: '诊断学', force_web: true }, H);
+      const t0 = r.data && r.data.sources && r.data.sources[0] ? r.data.sources[0].title : '';
+      check('live search 诊断学 -> 临床诊断学', r.status === 200 && r.data.origin === 'web' && t0.indexOf('临床诊断学') >= 0, { origin: r.data.origin, title: t0 });
+    } catch (e) {
+      skip('live search 诊断学', '网络不通：' + e.message);
+    }
+
+    // 端到端：变体放宽——麻醉生理学 不应再命中 针刺麻醉，应放宽到 麻醉学
+    try {
+      r = await req('POST', '/api/search/subject', { subject: '麻醉生理学', force_web: true }, H);
+      const t1 = r.data && r.data.sources && r.data.sources[0] ? r.data.sources[0].title : '';
+      check('live search 麻醉生理学 -> 麻醉学（非针刺麻醉）', r.status === 200 && r.data.origin === 'web' && t1.indexOf('针刺') < 0, { origin: r.data.origin, title: t1 });
+    } catch (e) {
+      skip('live search 麻醉生理学', '网络不通：' + e.message);
     }
 
     // 端到端：粘贴整理（不填 Key，走规则整理）
