@@ -8,6 +8,11 @@ v1 不做密码系统。首次使用调 `POST /api/users` 取昵称，服务端�
 浏览器存进 localStorage；之后所有个人接口都带请求头 `X-User-Key: <user_key>`。
 丢了 key = 丢了账号（可凭导出的备份 JSON 找回来，见导出接口）。
 
+v2 加账号系统（一人一账号）：注册用昵称 + 手机号 + 密码，密码只存 bcrypt 哈希
+（绝不存明文、不记日志）；登录成功返回该账号的 `user_key`，之后照旧带 `X-User-Key`。
+老用户（只有昵称 + `user_key` 的）无需迁移，照旧用 key 访问，也可调
+`POST /api/auth/bind` 给现有账号绑定手机号 + 密码。
+
 ## 公共库（只读）
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -20,7 +25,20 @@ v1 不做密码系统。首次使用调 `POST /api/users` 取昵称，服务端�
 ## 注册
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/users` | body `{nickname}`（必填，最多 50 字）→ `201 {user_key, nickname}` |
+| POST | `/api/users` | body `{nickname}`（必填，最多 50 字）→ `201 {user_key, nickname}`（v1 老方式，仍可用） |
+| POST | `/api/auth/register` | 注册账号：body `{nickname, phone, password}` → `201 {user_key, nickname, login_name}`。手机号为 11 位大陆手机号，密码 6–64 位；手机号已注册过返回 `409 phone_taken` |
+| POST | `/api/auth/login` | 登录：body `{phone, password}` → `200 {user_key, nickname, login_name}`。手机号或密码不对返回 `401 invalid_credentials`（不透露手机号是否注册过）；同一手机号连续输错 5 次锁 15 分钟，返回 `429 too_many_attempts` |
+| POST | `/api/auth/bind` | 给现有账号绑定手机号 + 密码（需 `X-User-Key`）：body `{phone, password}` → `200 {ok, login_name}`。已绑定过返回 `400 already_bound`；手机号被别的账号占了返回 `409 phone_taken` |
+
+## 学科分享码
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/library/:subjectId/share` | 生成分享码（需 `X-User-Key`）：把资料库里某一科（8 科，`subjectId` 如 `immunology`）生成一个 8 位分享码（随机、难猜，去掉易混字符）。每科每人默认一个有效的码，重复调用返回同一个；body `{force_new: true}` 时作废旧码、发新码（= 作废重发）。→ `201 {code, subject_id, subject_name}`；学科不存在 `404 subject_not_found` |
+| GET | `/api/library/shares` | 我发过的分享码（需 `X-User-Key`）：`[{code, subject_id, subject_name, created_at, revoked_at, status: "active"/"revoked", redeemed_count}]` |
+| POST | `/api/library/shares/:code/revoke` | 作废分享码（需 `X-User-Key`，只能作废自己发的）：→ `200 {ok}`；不是自己的码 `403 not_owner`；码不存在 `404 code_not_found` |
+| POST | `/api/share/redeem` | 领取分享码（需 `X-User-Key`）：body `{code}` → 把整科（章节、知识点、题）复制一份进领取者的个人资料库（`settings.customSubjects`，与联网搜集入库同一位置），`201 {ok, subject, key_points, questions}`。领走的是副本：分享者原内容不受影响，领取者的副本归领取者所有（可正常刷题、做计划、导出备份）；副本写不进公共库。重复领取幂等返回 `{already: true}`，不重复复制。码不存在 `404 invalid_code`；已被作废 `410 code_revoked`；学科不在库里 `404 subject_not_found` |
+
+分享码说明：码本身不含任何信息，只在服务端映射到学科 + 分享者；领取不校验领取者与分享者的关系，任何人拿到码都能领（码就是凭证，请只发给想分享的人）。
 
 ## AI 出题（千问，Key 由用户在页面上填）
 | 方法 | 路径 | 说明 |
@@ -52,7 +70,7 @@ Key 不走环境变量：用户在公开版设置页/AI 出题页填千问 API K
 ## 个人数据（都要 `X-User-Key`）
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/me` | 本人信息 + 各类数据条数 |
+| GET | `/api/me` | 本人信息 + 各类数据条数（`login_name` 为绑定的手机号，未绑定为 `null`） |
 | GET | `/api/me/progress` | 复习计划打钩记录 `[{subject_id, chapter_id, done}]` |
 | PUT | `/api/me/progress` | body `{items:[{subject_id, chapter_id, done}]}`（一次最多 200 条） |
 | POST | `/api/me/attempts` | body `{question_id, subject_id, selected, correct}`；答错自动进错题本 |
@@ -75,7 +93,13 @@ Key 不走环境变量：用户在公开版设置页/AI 出题页填千问 API K
 
 ## 错误
 - `401 missing_user_key / unknown_user_key`：没带或错的 key。
+- `401 invalid_credentials`：手机号或密码不对（登录）。
 - `403 read_only`：想往公共库写。
+- `403 not_owner`：想作废别人发的分享码。
+- `404 invalid_code / code_not_found / subject_not_found`：分享码或学科不存在。
+- `409 phone_taken`：手机号已被注册/绑定。
+- `410 code_revoked`：分享码已被分享者作废。
+- `429 too_many_attempts`：登录密码连续错太多次，锁 15 分钟。
 - `503 database_not_configured`：后端没配数据库，网站应退回本机模式（localStorage）。
 - `400`：参数不对（message 里写明原因）；`404`：不存在；`500`：服务器错。
 

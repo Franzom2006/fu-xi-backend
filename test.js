@@ -110,6 +110,102 @@ async function req(method, path, body, headers) {
     r = await req('POST', '/api/search/organize', { subject: '', text: 'x'.repeat(200) }, H);
     check('organize empty subject -> 400', r.status === 400 && r.data.error === 'bad_subject', r.data.error);
 
+
+    // ---- 账号系统 v2：手机号 + 密码 ----
+    r = await req('POST', '/api/auth/register', { nickname: '账号同学', phone: '123', password: 'pass1234' });
+    check('register bad phone -> 400', r.status === 400 && r.data.error === 'bad_phone', r.data.error);
+    r = await req('POST', '/api/auth/register', { nickname: '账号同学', phone: '13800000001', password: '12345' });
+    check('register short password -> 400', r.status === 400 && r.data.error === 'bad_password', r.data.error);
+    r = await req('POST', '/api/auth/register', { nickname: '', phone: '13800000001', password: 'pass1234' });
+    check('register empty nickname -> 400', r.status === 400, r.status);
+    r = await req('POST', '/api/auth/register', { nickname: '账号同学', phone: '13800000001', password: 'pass1234' });
+    check('register ok', r.status === 201 && r.data.user_key && r.data.login_name === '13800000001' && !('password_hash' in r.data), r.data.login_name);
+    const keyA = r.data.user_key;
+    const HA = { 'X-User-Key': keyA };
+    r = await req('POST', '/api/auth/register', { nickname: '重复', phone: '13800000001', password: 'pass1234' });
+    check('register duplicate phone -> 409', r.status === 409 && r.data.error === 'phone_taken', r.data.error);
+    r = await req('POST', '/api/auth/login', { phone: '13800000001', password: 'wrongpass' });
+    check('login wrong password -> 401', r.status === 401 && r.data.error === 'invalid_credentials', r.data.error);
+    r = await req('POST', '/api/auth/login', { phone: '13999999999', password: 'wrongpass' });
+    check('login unknown phone -> 401 (no leak)', r.status === 401 && r.data.error === 'invalid_credentials', r.data.error);
+    r = await req('POST', '/api/auth/login', { phone: '13800000001', password: 'pass1234' });
+    check('login ok returns same user_key', r.status === 200 && r.data.user_key === keyA && r.data.nickname === '账号同学' && !('password_hash' in r.data), r.data.user_key === keyA);
+    r = await req('GET', '/api/me', undefined, HA);
+    check('me shows login_name', r.status === 200 && r.data.login_name === '13800000001', r.data.login_name);
+    // 暴力破解限流：同一手机号连续错 5 次后锁 15 分钟（用专用号，不影响其他测试）
+    await req('POST', '/api/auth/register', { nickname: '限流号', phone: '13800000009', password: 'pass1234' });
+    for (let i = 0; i < 5; i++) {
+      r = await req('POST', '/api/auth/login', { phone: '13800000009', password: 'wrongpass' });
+      // 第 5 次失败即触发锁定（当次就返回 429）
+      check('lockout attempt ' + (i + 1) + (i < 4 ? ' -> 401' : ' -> 429'), i < 4 ? r.status === 401 : r.status === 429, r.status);
+    }
+    r = await req('POST', '/api/auth/login', { phone: '13800000009', password: 'wrongpass' });
+    check('lockout 6th attempt -> 429', r.status === 429 && r.data.error === 'too_many_attempts', r.data.error);
+    r = await req('POST', '/api/auth/login', { phone: '13800000009', password: 'pass1234' });
+    check('locked even with right password -> 429', r.status === 429, r.status);
+    // 老用户绑定：昵称-only 账号绑定手机号 + 密码
+    r = await req('POST', '/api/users', { nickname: '老用户' });
+    const keyOld = r.data.user_key;
+    const HOld = { 'X-User-Key': keyOld };
+    r = await req('POST', '/api/auth/bind', { phone: '13800000003', password: 'pass1234' }, HOld);
+    check('bind ok', r.status === 200 && r.data.login_name === '13800000003', r.data);
+    r = await req('POST', '/api/auth/login', { phone: '13800000003', password: 'pass1234' });
+    check('login after bind ok', r.status === 200 && r.data.user_key === keyOld, r.data.user_key === keyOld);
+    r = await req('POST', '/api/auth/bind', { phone: '13800000004', password: 'pass1234' }, HOld);
+    check('bind twice -> 400', r.status === 400 && r.data.error === 'already_bound', r.data.error);
+    r = await req('POST', '/api/users', { nickname: '老用户2' });
+    const HOld2 = { 'X-User-Key': r.data.user_key };
+    r = await req('POST', '/api/auth/bind', { phone: '13800000003', password: 'pass1234' }, HOld2);
+    check('bind phone taken by other -> 409', r.status === 409 && r.data.error === 'phone_taken', r.data.error);
+
+    // ---- 学科分享码 ----
+    r = await req('POST', '/api/auth/register', { nickname: '同学B', phone: '13800000012', password: 'pass1234' });
+    const keyB = r.data.user_key;
+    const HB = { 'X-User-Key': keyB };
+    r = await req('POST', '/api/auth/register', { nickname: '同学C', phone: '13800000013', password: 'pass1234' });
+    const keyC = r.data.user_key;
+    const HC = { 'X-User-Key': keyC };
+    r = await req('POST', '/api/library/nope/share', {}, HA);
+    check('share unknown subject -> 404', r.status === 404 && r.data.error === 'subject_not_found', r.data.error);
+    r = await req('POST', '/api/library/immunology/share', {}, HA);
+    check('share immunology -> 201 code', r.status === 201 && /^[A-Z2-9]{8}$/.test(r.data.code) && r.data.subject_name === '免疫学', r.data.code);
+    const code1 = r.data.code;
+    r = await req('POST', '/api/library/immunology/share', {}, HA);
+    check('share again returns same code', r.status === 200 && r.data.existed === true && r.data.code === code1, r.data.code);
+    r = await req('GET', '/api/library/shares', undefined, HA);
+    check('my shares list', r.status === 200 && r.data.shares.length === 1 && r.data.shares[0].status === 'active' && r.data.shares[0].redeemed_count === 0, r.data.shares);
+    r = await req('POST', '/api/share/redeem', { code: 'ZZZZZZZZ' }, HB);
+    check('redeem bad code -> 404', r.status === 404 && r.data.error === 'invalid_code', r.data.error);
+    r = await req('POST', '/api/share/redeem', { code: code1.toLowerCase() }, HB);
+    check('redeem ok (case-insensitive)', r.status === 201 && r.data.subject.name === '免疫学' && r.data.subject.chapters.length === 20 && r.data.questions === 42 && r.data.key_points === 98, { ch: r.data.subject && r.data.subject.chapters.length, q: r.data.questions });
+    const sharedId = r.data.subject.id;
+    check('shared copy has new id', sharedId !== 'immunology' && sharedId.startsWith('shared-immunology-'), sharedId);
+    r = await req('GET', '/api/me/settings', undefined, HB);
+    check('redeemed subject in B settings', r.status === 200 && (r.data.settings.customSubjects || []).some((s) => s.id === sharedId), (r.data.settings.customSubjects || []).length);
+    r = await req('POST', '/api/share/redeem', { code: code1 }, HB);
+    check('redeem twice idempotent', r.status === 200 && r.data.already === true, r.data.already);
+    r = await req('GET', '/api/me/settings', undefined, HB);
+    check('no duplicate copy after re-redeem', (r.data.settings.customSubjects || []).filter((s) => s.shared_from === 'immunology').length === 1, (r.data.settings.customSubjects || []).length);
+    r = await req('GET', '/api/library/shares', undefined, HA);
+    check('redeemed_count is 1', r.data.shares[0].redeemed_count === 1, r.data.shares[0].redeemed_count);
+    r = await req('POST', '/api/library/shares/' + code1 + '/revoke', {}, HB);
+    check('revoke by non-owner -> 403', r.status === 403 && r.data.error === 'not_owner', r.data.error);
+    r = await req('POST', '/api/library/shares/' + code1 + '/revoke', {}, HA);
+    check('revoke by owner ok', r.status === 200 && r.data.ok === true, r.data);
+    r = await req('POST', '/api/auth/register', { nickname: '同学D', phone: '13800000014', password: 'pass1234' });
+    const HD = { 'X-User-Key': r.data.user_key };
+    r = await req('POST', '/api/share/redeem', { code: code1 }, HD);
+    check('redeem revoked code -> 410', r.status === 410 && r.data.error === 'code_revoked', r.data.error);
+    r = await req('POST', '/api/library/immunology/share', { force_new: true }, HA);
+    check('force_new reissue', r.status === 201 && r.data.code !== code1, r.data.code);
+    const code2 = r.data.code;
+    r = await req('POST', '/api/share/redeem', { code: code2 }, HD);
+    check('redeem new code ok', r.status === 201 && r.data.subject.name === '免疫学', r.data.subject && r.data.subject.name);
+    r = await req('GET', '/api/library', undefined, HA);
+    check('library unchanged after share/redeem', r.data.subjects.length === 8 && r.data.subjects.reduce((n, s) => n + s.question_count, 0) === 401, r.data.subjects.length);
+    r = await req('POST', '/api/share/redeem', {}, HB);
+    check('redeem empty code -> 400', r.status === 400 && r.data.error === 'bad_code', r.data.error);
+
     // 导出 + 导入
     r = await req('GET', '/api/me/export', undefined, H);
     check('export', r.status === 200 && r.data.progress.length === 1 && r.data.materials.length === 1 && r.data.attempts.length === 2, {

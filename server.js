@@ -1,8 +1,9 @@
 // 期末复习网站 - 云端后端 (Render 免费版)
 // Node.js + Express + PostgreSQL
 // 设计：公共库只读共享；个人数据按 user_key 隔离；个人 -> 公共的写入一律拒绝。
-// 身份：v1 简单方案，用户首次使用时取昵称，服务端发一个 user_key（UUID），
-//       浏览器把 key 存在 localStorage，每次请求带 X-User-Key 头。不做密码系统。
+// 身份：v2 账号系统。注册用昵称 + 手机号 + 密码（bcrypt 哈希存库，绝不存明文）；
+//       登录成功返回该账号的 user_key，之后所有个人接口照旧带 X-User-Key 头。
+//       老用户（只有昵称 + user_key）无需迁移，照旧用 key 访问，也可绑定手机号 + 密码。
 // 免费版限制（Render 官方文档）：Web 服务 15 分钟无流量休眠，唤醒约 1 分钟；
 // 免费 PostgreSQL 创建后 30 天过期，过期后 14 天宽限期可升级，之后删库删数据。
 // 所以必须定期用 GET /api/me/export 导出备份。
@@ -11,6 +12,7 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
@@ -95,6 +97,29 @@ CREATE TABLE IF NOT EXISTS users (
   nickname TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- v2 账号系统：已建库的表用 ALTER 补列（IF NOT EXISTS，重复启动不报错）
+ALTER TABLE users ADD COLUMN IF NOT EXISTS login_name TEXT UNIQUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+-- 学科分享码：code 随机生成、主键保证唯一；revoked_at 为空 = 有效
+CREATE TABLE IF NOT EXISTS share_codes (
+  code TEXT PRIMARY KEY,
+  subject_id TEXT NOT NULL,
+  owner_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  revoked_at TIMESTAMPTZ
+);
+-- 分享领取记录：每人每码只领一次（UNIQUE 约束）；shared_subject_id 是领到的个人学科副本 id
+CREATE TABLE IF NOT EXISTS shared_subjects (
+  id SERIAL PRIMARY KEY,
+  recipient_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  shared_subject_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (recipient_key, code)
+);
+CREATE INDEX IF NOT EXISTS idx_share_codes_owner ON share_codes(owner_key, subject_id);
+CREATE INDEX IF NOT EXISTS idx_shared_subjects_code ON shared_subjects(code);
 CREATE TABLE IF NOT EXISTS progress (
   user_key TEXT NOT NULL REFERENCES users(user_key) ON DELETE CASCADE,
   subject_id TEXT NOT NULL,
@@ -171,12 +196,13 @@ async function requireUser(req, res, next) {
     return res.status(401).json({ error: 'missing_user_key', message: '缺少 X-User-Key 请求头，请先注册/取昵称。' });
   }
   try {
-    const r = await pool.query('SELECT user_key, nickname, created_at FROM users WHERE user_key = $1', [key]);
+    const r = await pool.query('SELECT user_key, nickname, login_name, created_at FROM users WHERE user_key = $1', [key]);
     if (r.rows.length === 0) {
       return res.status(401).json({ error: 'unknown_user_key', message: '未知的用户 key，请重新注册。' });
     }
     req.userKey = key;
     req.nickname = r.rows[0].nickname;
+    req.loginName = r.rows[0].login_name || null;
     next();
   } catch (e) {
     next(e);
@@ -223,6 +249,213 @@ app.get('/api/library', (req, res) => {
   });
 });
 
+
+// ---------------- 学科分享码 ----------------
+// 分享码：8 位字符（去掉易混的 0/O/1/I/l），随机生成、难猜；码本身不含任何信息，
+// 只在服务端映射到学科 + 分享者。主键保证唯一，冲突时重抽。
+const SHARE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function genShareCode() {
+  const buf = crypto.randomBytes(8);
+  let code = '';
+  for (let i = 0; i < 8; i++) code += SHARE_ALPHABET[buf[i] % SHARE_ALPHABET.length];
+  return code;
+}
+async function genUniqueShareCode() {
+  for (let i = 0; i < 10; i++) {
+    const code = genShareCode();
+    const r = await pool.query('SELECT code FROM share_codes WHERE code=$1', [code]);
+    if (!r.rows.length) return code;
+  }
+  throw new Error('share_code_collision');
+}
+// 把资料库整科复制成领取者的个人学科：新 id/新章节 id/新题目 id（避免与原学科
+// 的 id 撞车），内容（章节、知识点、题）原样复制。领走的是副本，分享者原内容不动。
+function copySubjectForShare(subject) {
+  const stamp = Date.now().toString(36);
+  const sid = 'shared-' + subject.id + '-' + stamp + Math.floor(Math.random() * 1000);
+  const chapters = (subject.chapters || []).map((ch, i) => ({
+    id: sid + '-ch' + (i + 1),
+    number: ch.number != null ? ch.number : i + 1,
+    title: ch.title,
+    source: ch.source || '',
+    key_points: JSON.parse(JSON.stringify(ch.key_points || [])),
+    questions: (ch.questions || []).map((q, j) => ({
+      id: sid + '-q' + (i + 1) + '-' + (j + 1),
+      type: q.type || 'choice',
+      stem: q.stem,
+      options: q.options || [],
+      answer: q.answer,
+      explanation: q.explanation || '',
+      source: q.source || '',
+    })),
+  }));
+  return {
+    id: sid,
+    name: subject.name,
+    exam_date: subject.exam_date || null,
+    textbook: subject.textbook || '',
+    source: 'shared',
+    shared_from: subject.id,
+    chapters,
+  };
+}
+
+// 生成分享码：每科每人默认一个有效的码（重复调用返回同一个）；force_new=true 时
+// 作废旧码、发一个新码（= 作废重发）。
+app.post(
+  '/api/library/:subjectId/share',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const subject = LIB_BY_ID[req.params.subjectId];
+    if (!subject) return res.status(404).json({ error: 'subject_not_found', message: '没有这个学科。' });
+    const forceNew = req.body && req.body.force_new === true;
+    const existing = await pool.query(
+      'SELECT code, created_at FROM share_codes WHERE owner_key=$1 AND subject_id=$2 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1',
+      [req.userKey, subject.id]
+    );
+    if (existing.rows.length && !forceNew) {
+      return res.json({
+        code: existing.rows[0].code,
+        subject_id: subject.id,
+        subject_name: subject.name,
+        existed: true,
+        created_at: existing.rows[0].created_at,
+      });
+    }
+    if (existing.rows.length && forceNew) {
+      await pool.query('UPDATE share_codes SET revoked_at=now() WHERE owner_key=$1 AND subject_id=$2 AND revoked_at IS NULL', [
+        req.userKey,
+        subject.id,
+      ]);
+    }
+    const code = await genUniqueShareCode();
+    await pool.query('INSERT INTO share_codes(code, subject_id, owner_key) VALUES($1,$2,$3)', [code, subject.id, req.userKey]);
+    res.status(201).json({ code, subject_id: subject.id, subject_name: subject.name, existed: false });
+  })
+);
+
+// 我发过的分享码（含已作废的、被领次数）
+app.get(
+  '/api/library/shares',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const r = await pool.query(
+      `SELECT sc.code, sc.subject_id, sc.created_at, sc.revoked_at,
+              count(ss.id)::int AS redeemed_count
+       FROM share_codes sc
+       LEFT JOIN shared_subjects ss ON ss.code = sc.code
+       WHERE sc.owner_key=$1
+       GROUP BY sc.code, sc.subject_id, sc.created_at, sc.revoked_at
+       ORDER BY sc.created_at DESC`,
+      [req.userKey]
+    );
+    res.json({
+      shares: r.rows.map((row) => ({
+        code: row.code,
+        subject_id: row.subject_id,
+        subject_name: (LIB_BY_ID[row.subject_id] || {}).name || row.subject_id,
+        created_at: row.created_at,
+        revoked_at: row.revoked_at,
+        status: row.revoked_at ? 'revoked' : 'active',
+        redeemed_count: row.redeemed_count,
+      })),
+    });
+  })
+);
+
+// 作废分享码（只能作废自己发的）
+app.post(
+  '/api/library/shares/:code/revoke',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const code = String(req.params.code || '')
+      .trim()
+      .toUpperCase();
+    const r = await pool.query('SELECT code, owner_key, revoked_at FROM share_codes WHERE code=$1', [code]);
+    if (!r.rows.length) return res.status(404).json({ error: 'code_not_found', message: '分享码不存在。' });
+    if (r.rows[0].owner_key !== req.userKey) {
+      return res.status(403).json({ error: 'not_owner', message: '只能作废自己发的分享码。' });
+    }
+    if (r.rows[0].revoked_at) return res.json({ ok: true, already: true, message: '这个码已经作废了。' });
+    await pool.query('UPDATE share_codes SET revoked_at=now() WHERE code=$1', [code]);
+    res.json({ ok: true });
+  })
+);
+
+// 领取分享码：把整科复制一份进领取者的个人资料库（settings.customSubjects，
+// 与联网搜集入库同一位置；只读复制，分享者原内容不受影响，也写不进公共库）。
+// 每人每码只领一次，重复领取幂等返回、不重复复制。
+app.post(
+  '/api/share/redeem',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const code = String((req.body && req.body.code) || '')
+      .trim()
+      .toUpperCase();
+    if (!code) return res.status(400).json({ error: 'bad_code', message: '请填写分享码。' });
+    const r = await pool.query('SELECT code, subject_id, owner_key, revoked_at FROM share_codes WHERE code=$1', [code]);
+    if (!r.rows.length) return res.status(404).json({ error: 'invalid_code', message: '分享码不存在，请核对后重试。' });
+    const row = r.rows[0];
+    if (row.revoked_at) {
+      return res.status(410).json({ error: 'code_revoked', message: '这个分享码已被分享者作废，请找对方要一个新的。' });
+    }
+    const subject = LIB_BY_ID[row.subject_id];
+    if (!subject) return res.status(404).json({ error: 'subject_not_found', message: '分享码对应的学科已经不在库里了。' });
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const done = await client.query('SELECT shared_subject_id FROM shared_subjects WHERE recipient_key=$1 AND code=$2', [
+        req.userKey,
+        code,
+      ]);
+      if (done.rows.length) {
+        await client.query('ROLLBACK');
+        const settings0 = await getUserSettings(req.userKey);
+        const mine0 = (settings0.customSubjects || []).find((s) => s && s.id === done.rows[0].shared_subject_id);
+        return res.json({ ok: true, already: true, subject: mine0 || null, code, message: '你已经领过这个学科了。' });
+      }
+      const copy = copySubjectForShare(subject);
+      const srow = await client.query('SELECT data FROM settings WHERE user_key=$1', [req.userKey]);
+      const settings = srow.rows.length ? srow.rows[0].data || {} : {};
+      const customs = Array.isArray(settings.customSubjects) ? settings.customSubjects : [];
+      customs.push(copy);
+      const next = Object.assign({}, settings, { customSubjects: customs });
+      await client.query(
+        `INSERT INTO settings(user_key, data, updated_at) VALUES($1,$2,now())
+         ON CONFLICT (user_key) DO UPDATE SET data=EXCLUDED.data, updated_at=now()`,
+        [req.userKey, JSON.stringify(next)]
+      );
+      await client.query('INSERT INTO shared_subjects(recipient_key, code, subject_id, shared_subject_id) VALUES($1,$2,$3,$4)', [
+        req.userKey,
+        code,
+        subject.id,
+        copy.id,
+      ]);
+      await client.query('COMMIT');
+      res.status(201).json({
+        ok: true,
+        already: false,
+        code,
+        subject: copy,
+        key_points: copy.chapters.reduce((n, c) => n + c.key_points.length, 0),
+        questions: copy.chapters.reduce((n, c) => n + c.questions.length, 0),
+        message: '已把《' + subject.name + '》领进你的个人资料库。',
+      });
+    } catch (e) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (_) {}
+      throw e;
+    } finally {
+      client.release();
+    }
+  })
+);
+
 app.get('/api/library/:subjectId', (req, res) => {
   const s = LIB_BY_ID[req.params.subjectId];
   if (!s) return res.status(404).json({ error: 'subject_not_found' });
@@ -253,6 +486,124 @@ app.post(
   })
 );
 
+// ---------------- 账号系统（v2）：手机号 + 密码，一人一账号 ----------------
+// 登录名用手机号（11 位大陆手机号）。密码只存 bcrypt 哈希（bcryptjs，cost 10），
+// 绝不存明文、不记日志。会话凭证复用现有 user_key：登录成功返回该账号的 user_key，
+// 之后所有个人接口照旧带 X-User-Key。老用户（只有昵称 + user_key）无需迁移，
+// 照旧用 key 访问；也可调 POST /api/auth/bind 给现有账号绑定手机号 + 密码。
+const PHONE_RE = /^1[3-9]\d{9}$/;
+const BCRYPT_COST = 10;
+const LOGIN_MAX_FAILS = 5; // 同一手机号连续输错 5 次
+const LOGIN_LOCK_MS = 15 * 60 * 1000; // 锁 15 分钟
+const loginFails = new Map(); // phone -> { count, firstAt, lockedUntil }
+function loginLocked(phone) {
+  const e = loginFails.get(phone);
+  return !!(e && e.lockedUntil && Date.now() < e.lockedUntil);
+}
+function recordLoginFail(phone) {
+  const now = Date.now();
+  const e = loginFails.get(phone) || { count: 0, firstAt: now, lockedUntil: 0 };
+  if (now - e.firstAt > LOGIN_LOCK_MS) {
+    e.count = 0;
+    e.firstAt = now;
+    e.lockedUntil = 0;
+  }
+  e.count += 1;
+  if (e.count >= LOGIN_MAX_FAILS) e.lockedUntil = now + LOGIN_LOCK_MS;
+  loginFails.set(phone, e);
+  return e;
+}
+function clearLoginFails(phone) {
+  loginFails.delete(phone);
+}
+// 账号不存在时也用一个固定假哈希做 compare，避免用时差泄露“手机号是否注册过”
+const DUMMY_HASH = bcrypt.hashSync('fu-xi-dummy-password-never-used', BCRYPT_COST);
+function validPhonePassword(body) {
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!PHONE_RE.test(phone)) return { error: 'bad_phone', message: '手机号格式不对（11 位大陆手机号）。' };
+  if (password.length < 6 || password.length > 64) return { error: 'bad_password', message: '密码至少 6 位，最多 64 位。' };
+  return { phone, password };
+}
+
+// 注册账号：昵称 + 手机号 + 密码
+app.post(
+  '/api/auth/register',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const nickname = typeof req.body.nickname === 'string' ? req.body.nickname.trim() : '';
+    if (!nickname || nickname.length > 50) {
+      return res.status(400).json({ error: 'bad_nickname', message: '昵称不能为空，最多 50 字。' });
+    }
+    const v = validPhonePassword(req.body || {});
+    if (v.error) return res.status(400).json({ error: v.error, message: v.message });
+    const dup = await pool.query('SELECT user_key FROM users WHERE login_name=$1', [v.phone]);
+    if (dup.rows.length) {
+      return res.status(409).json({ error: 'phone_taken', message: '这个手机号已经注册过账号，请直接登录。' });
+    }
+    const hash = await bcrypt.hash(v.password, BCRYPT_COST);
+    const userKey = crypto.randomUUID();
+    await pool.query('INSERT INTO users(user_key, nickname, login_name, password_hash) VALUES($1,$2,$3,$4)', [
+      userKey,
+      nickname,
+      v.phone,
+      hash,
+    ]);
+    res.status(201).json({ user_key: userKey, nickname, login_name: v.phone });
+  })
+);
+
+// 登录：手机号 + 密码，成功返回该账号的 user_key（之后照旧带 X-User-Key）
+app.post(
+  '/api/auth/login',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const phone = typeof req.body.phone === 'string' ? req.body.phone.trim() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (!PHONE_RE.test(phone) || !password) {
+      return res.status(401).json({ error: 'invalid_credentials', message: '手机号或密码不对。' });
+    }
+    if (loginLocked(phone)) {
+      return res.status(429).json({ error: 'too_many_attempts', message: '密码连续错太多次，请 15 分钟后再试。' });
+    }
+    const r = await pool.query('SELECT user_key, nickname, password_hash FROM users WHERE login_name=$1', [phone]);
+    const row = r.rows[0];
+    const ok = await bcrypt.compare(password, (row && row.password_hash) || DUMMY_HASH);
+    if (!ok || !row) {
+      recordLoginFail(phone);
+      if (loginLocked(phone)) {
+        return res.status(429).json({ error: 'too_many_attempts', message: '密码连续错太多次，请 15 分钟后再试。' });
+      }
+      return res.status(401).json({ error: 'invalid_credentials', message: '手机号或密码不对。' });
+    }
+    clearLoginFails(phone);
+    res.json({ user_key: row.user_key, nickname: row.nickname, login_name: phone });
+  })
+);
+
+// 给老账号绑定手机号 + 密码（老用户自愿绑定，不强制；绑过一次就不能再绑）
+app.post(
+  '/api/auth/bind',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const me = await pool.query('SELECT login_name FROM users WHERE user_key=$1', [req.userKey]);
+    if (me.rows.length && me.rows[0].login_name) {
+      return res.status(400).json({ error: 'already_bound', message: '这个账号已经绑定过手机号。' });
+    }
+    const v = validPhonePassword(req.body || {});
+    if (v.error) return res.status(400).json({ error: v.error, message: v.message });
+    const dup = await pool.query('SELECT user_key FROM users WHERE login_name=$1', [v.phone]);
+    if (dup.rows.length) {
+      return res.status(409).json({ error: 'phone_taken', message: '这个手机号已经被别的账号绑定了。' });
+    }
+    const hash = await bcrypt.hash(v.password, BCRYPT_COST);
+    await pool.query('UPDATE users SET login_name=$1, password_hash=$2 WHERE user_key=$3', [v.phone, hash, req.userKey]);
+    res.json({ ok: true, login_name: v.phone });
+  })
+);
+
+
 // ---------------- 个人数据（需 X-User-Key） ----------------
 app.use('/api/me', needDb, requireUser);
 
@@ -268,6 +619,7 @@ app.get(
     res.json({
       user_key: req.userKey,
       nickname: req.nickname,
+      login_name: req.loginName || null,
       counts: { progress: p.rows[0].n, attempts: a.rows[0].n, wrong: w.rows[0].n, materials: m.rows[0].n },
     });
   })
