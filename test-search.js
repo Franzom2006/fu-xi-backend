@@ -13,6 +13,7 @@ const {
   buildSubjectVariants,
   scoreWikiTitle,
   textRelevanceGate,
+  isDisambiguationText,
 } = require('./server.js');
 
 const BASE = 'http://127.0.0.1:3457';
@@ -157,6 +158,39 @@ check(
 // ---------- 纯函数：正文相关性门槛 ----------
 check('gate 相关正文通过', textRelevanceGate('麻醉生理学是研究麻醉药理的学科。', '麻醉生理学') === true);
 check('gate 无关正文不通过', textRelevanceGate('今天天气很好，适合出去散步。', '麻醉生理学') === false);
+
+// ---------- 纯函数：消歧义页作废 + 带科目全名的查询打分 ----------
+// 用户截图：裸“马原”命中消歧义页（作家/法官/政客），裸“导论”命中《算法导论》。
+// 带科目全名的查询“马克思主义基本原理 导论”必须让正文条目高分、
+// 《算法导论》低于阈值 60，消歧义页文本一律判为消歧义。
+check(
+  'disambig 马原消歧义页判为消歧义',
+  isDisambiguationText(
+    '马原可以指：马原（作家），中国先锋派作家；马原（政治人物），中国法官，曾任最高人民法院副院长；马克思主义基本原理概论，简称马原。',
+    '马原',
+  ) === true,
+);
+check(
+  'disambig 标题含消歧义判为消歧义',
+  isDisambiguationText('某某的介绍', '马原 (消歧义)') === true,
+);
+check(
+  'disambig 正常正文不判为消歧义',
+  isDisambiguationText(
+    '马克思主义基本原理的导论：马克思主义是关于无产阶级和人类解放的科学。',
+    '马克思主义基本原理',
+  ) === false,
+);
+check(
+  'score 马克思主义基本原理 for “马克思主义基本原理 导论” >= 60',
+  scoreWikiTitle('马克思主义基本原理', '马克思主义基本原理 导论') >= 60,
+  scoreWikiTitle('马克思主义基本原理', '马克思主义基本原理 导论'),
+);
+check(
+  'score 算法导论 for “马克思主义基本原理 导论” < 60',
+  scoreWikiTitle('算法导论', '马克思主义基本原理 导论') < 60,
+  scoreWikiTitle('算法导论', '马克思主义基本原理 导论'),
+);
 
 // ---------- 联网实测 ----------
 (async () => {
