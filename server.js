@@ -100,6 +100,25 @@ CREATE TABLE IF NOT EXISTS users (
 -- v2 账号系统：已建库的表用 ALTER 补列（IF NOT EXISTS，重复启动不报错）
 ALTER TABLE users ADD COLUMN IF NOT EXISTS login_name TEXT UNIQUE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+-- 恢复码：只存 SHA-256 哈希，明文只在生成那一次返回给用户本人
+ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_code_hash TEXT;
+-- 管理员用整数 id 寻址（不暴露 user_key）；序列在 initDb 里建（pg-mem 不支持
+-- CREATE SEQUENCE IF NOT EXISTS），默认值 + 回填保证新老行都有 id
+ALTER TABLE users ADD COLUMN IF NOT EXISTS id INTEGER;
+ALTER TABLE users ALTER COLUMN id SET DEFAULT nextval('users_id_seq');
+UPDATE users SET id = nextval('users_id_seq') WHERE id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_users_id ON users(id);
+-- 通用键值表：存管理员密码哈希等单例配置
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- 管理员会话：只存 token 的 SHA-256 哈希，7 天过期
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash TEXT PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
 -- 学科分享码：code 随机生成、主键保证唯一；revoked_at 为空 = 有效
 CREATE TABLE IF NOT EXISTS share_codes (
   code TEXT PRIMARY KEY,
@@ -174,6 +193,13 @@ async function initDb() {
   if (!pool) {
     console.warn('[db] DATABASE_URL not set; /api/me/* will return 503, library stays available');
     return;
+  }
+  // users.id 的序列：pg-mem 不支持 CREATE SEQUENCE IF NOT EXISTS，
+  // 建一次、已存在就忽略（真实 Postgres 重启时走这里）。
+  try {
+    await pool.query('CREATE SEQUENCE users_id_seq');
+  } catch (e) {
+    if (!/already exists/i.test(e && e.message ? e.message : '')) throw e;
   }
   await pool.query(SCHEMA);
   dbReady = true;
@@ -526,6 +552,120 @@ function validPhonePassword(body) {
   return { phone, password };
 }
 
+// ---------------- 恢复码：16 位，分 4 组显示；只存 SHA-256 哈希 ----------------
+// 字母表去掉易混字符（0/O/1/I/l）。明文只在生成那一次返回，服务端绝不存明文。
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function genRecoveryCode() {
+  const bytes = crypto.randomBytes(16);
+  let raw = '';
+  for (let i = 0; i < 16; i++) raw += RECOVERY_ALPHABET[bytes[i] % 32];
+  return raw;
+}
+function formatRecoveryCode(raw) {
+  return String(raw).match(/.{1,4}/g).join('-');
+}
+function normRecoveryCode(input) {
+  return String(input || '').toUpperCase().replace(/[\s-]/g, '');
+}
+function sha256hex(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+// 通用失败计数（找回、管理认领、管理员登录共用；登录沿用已有的 loginFails）
+function newFailState() {
+  return { count: 0, firstAt: Date.now(), lockedUntil: 0 };
+}
+function isFailLocked(st) {
+  return !!(st && st.lockedUntil && Date.now() < st.lockedUntil);
+}
+function recordFailState(st) {
+  const now = Date.now();
+  if (now - st.firstAt > LOGIN_LOCK_MS) {
+    st.count = 0;
+    st.firstAt = now;
+    st.lockedUntil = 0;
+  }
+  st.count += 1;
+  if (st.count >= LOGIN_MAX_FAILS) st.lockedUntil = now + LOGIN_LOCK_MS;
+  return st;
+}
+const recoverFails = new Map(); // phone -> fail state（找回恢复码连续错 5 次锁 15 分钟）
+
+// ---------------- 管理员：认领码 + token ----------------
+// 认领码是 24 位（同样去掉易混字符），这里只存它的 SHA-256 哈希；
+// 明文只在首次交付时由人工转交，绝不写进仓库或日志。测试时可用环境变量
+// ADMIN_SETUP_CODE 覆盖（仅本地测试用，生产环境不设该变量）。
+const ADMIN_SETUP_HASH = process.env.ADMIN_SETUP_CODE
+  ? sha256hex(normRecoveryCode(process.env.ADMIN_SETUP_CODE))
+  : 'f4d3fe84d3642754857e2bef5443a0f41ff99f98e504871fda6c3a80d2d2c6bf';
+const ADMIN_TOKEN_DAYS = 7;
+const adminSetupState = newFailState(); // 认领连续错 5 次锁 15 分钟（全局）
+const adminLoginState = newFailState(); // 管理员登录连续错 5 次锁 15 分钟（全局）
+function hashAdminToken(token) {
+  return sha256hex('admin-token:' + token);
+}
+async function createAdminSession() {
+  const token = crypto.randomUUID();
+  const expires = new Date(Date.now() + ADMIN_TOKEN_DAYS * 24 * 3600 * 1000);
+  await pool.query('INSERT INTO admin_sessions(token_hash, expires_at) VALUES($1,$2)', [
+    hashAdminToken(token),
+    expires.toISOString(),
+  ]);
+  return token;
+}
+async function getMeta(key) {
+  const r = await pool.query('SELECT value FROM meta WHERE key=$1', [key]);
+  return r.rows.length ? r.rows[0].value : null;
+}
+async function setMeta(key, value) {
+  const r = await pool.query('SELECT key FROM meta WHERE key=$1', [key]);
+  if (r.rows.length) await pool.query('UPDATE meta SET value=$1 WHERE key=$2', [value, key]);
+  else await pool.query('INSERT INTO meta(key, value) VALUES($1,$2)', [key, value]);
+}
+async function requireAdmin(req, res, next) {
+  const token = req.header('X-Admin-Key') || '';
+  if (!token) {
+    return res.status(401).json({ error: 'admin_auth_required', message: '需要管理员登录。' });
+  }
+  try {
+    const r = await pool.query(
+      'SELECT token_hash FROM admin_sessions WHERE token_hash=$1 AND expires_at > now()',
+      [hashAdminToken(token)]
+    );
+    if (!r.rows.length) {
+      return res.status(401).json({ error: 'admin_auth_required', message: '管理员登录已失效，请重新登录。' });
+    }
+    next();
+  } catch (e) {
+    next(e);
+  }
+}
+// 管理员按整数 id 找用户（绝不拿 user_key 当地址暴露出去）
+async function findUserByAdminId(id) {
+  const n = Number.parseInt(id, 10);
+  if (!Number.isInteger(n)) return null;
+  const r = await pool.query('SELECT user_key, nickname, login_name FROM users WHERE id=$1', [n]);
+  return r.rows[0] || null;
+}
+// 登录锁状态（内存 loginFails 里的，管理员列表要展示）
+function lockStateForPhone(phone) {
+  if (!phone) return { locked_until: null, failed_attempts: 0 };
+  const e = loginFails.get(phone);
+  if (!e) return { locked_until: null, failed_attempts: 0 };
+  if (Date.now() - e.firstAt > LOGIN_LOCK_MS) return { locked_until: null, failed_attempts: 0 };
+  return {
+    locked_until: e.lockedUntil && Date.now() < e.lockedUntil ? new Date(e.lockedUntil).toISOString() : null,
+    failed_attempts: e.count,
+  };
+}
+
 // 注册账号：昵称 + 手机号 + 密码
 app.post(
   '/api/auth/register',
@@ -543,13 +683,13 @@ app.post(
     }
     const hash = await bcrypt.hash(v.password, BCRYPT_COST);
     const userKey = crypto.randomUUID();
-    await pool.query('INSERT INTO users(user_key, nickname, login_name, password_hash) VALUES($1,$2,$3,$4)', [
-      userKey,
-      nickname,
-      v.phone,
-      hash,
-    ]);
-    res.status(201).json({ user_key: userKey, nickname, login_name: v.phone });
+    const recCode = genRecoveryCode();
+    await pool.query(
+      'INSERT INTO users(user_key, nickname, login_name, password_hash, recovery_code_hash) VALUES($1,$2,$3,$4,$5)',
+      [userKey, nickname, v.phone, hash, sha256hex(recCode)]
+    );
+    // 恢复码明文只在这一次返回，页面要当场展示、让用户保存好
+    res.status(201).json({ user_key: userKey, nickname, login_name: v.phone, recovery_code: formatRecoveryCode(recCode) });
   })
 );
 
@@ -587,7 +727,7 @@ app.post(
   needDb,
   requireUser,
   asyncHandler(async (req, res) => {
-    const me = await pool.query('SELECT login_name FROM users WHERE user_key=$1', [req.userKey]);
+    const me = await pool.query('SELECT login_name, recovery_code_hash FROM users WHERE user_key=$1', [req.userKey]);
     if (me.rows.length && me.rows[0].login_name) {
       return res.status(400).json({ error: 'already_bound', message: '这个账号已经绑定过手机号。' });
     }
@@ -599,7 +739,347 @@ app.post(
     }
     const hash = await bcrypt.hash(v.password, BCRYPT_COST);
     await pool.query('UPDATE users SET login_name=$1, password_hash=$2 WHERE user_key=$3', [v.phone, hash, req.userKey]);
-    res.json({ ok: true, login_name: v.phone });
+    // 老账号之前没有恢复码的，绑定时补发一个（明文只给这一次）
+    let recovery_code;
+    if (!me.rows[0].recovery_code_hash) {
+      const rc = genRecoveryCode();
+      await pool.query('UPDATE users SET recovery_code_hash=$1 WHERE user_key=$2', [sha256hex(rc), req.userKey]);
+      recovery_code = formatRecoveryCode(rc);
+    }
+    res.json({ ok: true, login_name: v.phone, ...(recovery_code ? { recovery_code } : {}) });
+  })
+);
+
+
+// 找回密码：手机号 + 恢复码 + 新密码。没有短信服务商，恢复码是唯一自助找回路。
+// 错码不透露手机号是否注册过；连续错 5 次锁 15 分钟；成功后旧恢复码作废并换发新码。
+app.post(
+  '/api/auth/recover',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const phone = typeof req.body.phone === 'string' ? req.body.phone.trim() : '';
+    const code = normRecoveryCode(req.body && req.body.recovery_code);
+    const newPassword = typeof req.body.new_password === 'string' ? req.body.new_password : '';
+    if (!PHONE_RE.test(phone) || !/^[A-HJ-NP-Z2-9]{16}$/.test(code)) {
+      return res.status(401).json({ error: 'invalid_recovery', message: '手机号或恢复码不对。' });
+    }
+    if (newPassword.length < 6 || newPassword.length > 64) {
+      return res.status(400).json({ error: 'bad_password', message: '新密码至少 6 位，最多 64 位。' });
+    }
+    const st = recoverFails.get(phone) || newFailState();
+    if (isFailLocked(st)) {
+      return res.status(429).json({ error: 'too_many_attempts', message: '恢复码连续错太多次，请 15 分钟后再试。' });
+    }
+    const r = await pool.query('SELECT user_key, nickname, recovery_code_hash FROM users WHERE login_name=$1', [phone]);
+    const row = r.rows[0];
+    const ok =
+      !!row &&
+      !!row.recovery_code_hash &&
+      timingSafeEqualHex(sha256hex(code), row.recovery_code_hash);
+    if (!ok) {
+      recordFailState(st);
+      recoverFails.set(phone, st);
+      if (isFailLocked(st)) {
+        return res.status(429).json({ error: 'too_many_attempts', message: '恢复码连续错太多次，请 15 分钟后再试。' });
+      }
+      return res.status(401).json({ error: 'invalid_recovery', message: '手机号或恢复码不对。' });
+    }
+    recoverFails.delete(phone);
+    clearLoginFails(phone);
+    const hash = await bcrypt.hash(newPassword, BCRYPT_COST);
+    const newCode = genRecoveryCode();
+    await pool.query('UPDATE users SET password_hash=$1, recovery_code_hash=$2 WHERE user_key=$3', [
+      hash,
+      sha256hex(newCode),
+      row.user_key,
+    ]);
+    res.json({
+      ok: true,
+      user_key: row.user_key,
+      nickname: row.nickname,
+      recovery_code: formatRecoveryCode(newCode),
+    });
+  })
+);
+
+// 登录态下重新生成恢复码（旧码立即作废；明文只给这一次）
+app.post(
+  '/api/auth/recovery-code',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const code = genRecoveryCode();
+    await pool.query('UPDATE users SET recovery_code_hash=$1 WHERE user_key=$2', [sha256hex(code), req.userKey]);
+    res.json({ ok: true, recovery_code: formatRecoveryCode(code) });
+  })
+);
+
+// 登录态下改密码（需当前密码）
+app.post(
+  '/api/auth/change-password',
+  needDb,
+  requireUser,
+  asyncHandler(async (req, res) => {
+    const cur = typeof req.body.current_password === 'string' ? req.body.current_password : '';
+    const next = typeof req.body.new_password === 'string' ? req.body.new_password : '';
+    if (next.length < 6 || next.length > 64) {
+      return res.status(400).json({ error: 'bad_password', message: '新密码至少 6 位，最多 64 位。' });
+    }
+    const r = await pool.query('SELECT password_hash, login_name FROM users WHERE user_key=$1', [req.userKey]);
+    const row = r.rows[0];
+    if (!row || !row.password_hash) {
+      return res.status(400).json({ error: 'no_password', message: '这个账号没有设置登录密码，请先绑定手机号。' });
+    }
+    const ok = await bcrypt.compare(cur, row.password_hash);
+    if (!ok) {
+      return res.status(401).json({ error: 'invalid_credentials', message: '当前密码不对。' });
+    }
+    const hash = await bcrypt.hash(next, BCRYPT_COST);
+    await pool.query('UPDATE users SET password_hash=$1 WHERE user_key=$2', [hash, req.userKey]);
+    if (row.login_name) {
+      clearLoginFails(row.login_name);
+      recoverFails.delete(row.login_name);
+    }
+    res.json({ ok: true });
+  })
+);
+
+// ---------------- 管理员：认领一次，之后凭 token 管理账号 ----------------
+// 认领码只认哈希；管理员密码 bcrypt 存 meta 表；token 随机 UUID 只存哈希，7 天过期。
+app.get(
+  '/api/admin/status',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const hash = await getMeta('admin_password_hash');
+    res.json({ setup: !!hash });
+  })
+);
+
+app.post(
+  '/api/admin/setup',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const existing = await getMeta('admin_password_hash');
+    if (existing) {
+      return res.status(403).json({ error: 'admin_exists', message: '管理员已经设置过，不能重复认领。' });
+    }
+    if (isFailLocked(adminSetupState)) {
+      return res.status(429).json({ error: 'too_many_attempts', message: '认领码连续错太多次，请 15 分钟后再试。' });
+    }
+    const code = normRecoveryCode(req.body && req.body.code);
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    const okCode =
+      /^[A-HJ-NP-Z2-9]{24}$/.test(code) && timingSafeEqualHex(sha256hex(code), ADMIN_SETUP_HASH);
+    if (!okCode) {
+      recordFailState(adminSetupState);
+      if (isFailLocked(adminSetupState)) {
+        return res.status(429).json({ error: 'too_many_attempts', message: '认领码连续错太多次，请 15 分钟后再试。' });
+      }
+      return res.status(401).json({ error: 'invalid_setup_code', message: '认领码不对。' });
+    }
+    if (password.length < 8 || password.length > 64) {
+      return res.status(400).json({ error: 'bad_password', message: '管理员密码至少 8 位，最多 64 位。' });
+    }
+    // 再查一次防并发重复认领
+    if (await getMeta('admin_password_hash')) {
+      return res.status(403).json({ error: 'admin_exists', message: '管理员已经设置过，不能重复认领。' });
+    }
+    adminSetupState.count = 0;
+    adminSetupState.lockedUntil = 0;
+    const hash = await bcrypt.hash(password, BCRYPT_COST);
+    await setMeta('admin_password_hash', hash);
+    const token = await createAdminSession();
+    res.status(201).json({ ok: true, admin_token: token });
+  })
+);
+
+app.post(
+  '/api/admin/login',
+  needDb,
+  asyncHandler(async (req, res) => {
+    const hash = await getMeta('admin_password_hash');
+    if (!hash) {
+      return res.status(403).json({ error: 'admin_not_setup', message: '管理员还没认领，请先用认领码设置管理员密码。' });
+    }
+    if (isFailLocked(adminLoginState)) {
+      return res.status(429).json({ error: 'too_many_attempts', message: '管理员密码连续错太多次，请 15 分钟后再试。' });
+    }
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    const ok = await bcrypt.compare(password, hash);
+    if (!ok) {
+      recordFailState(adminLoginState);
+      if (isFailLocked(adminLoginState)) {
+        return res.status(429).json({ error: 'too_many_attempts', message: '管理员密码连续错太多次，请 15 分钟后再试。' });
+      }
+      return res.status(401).json({ error: 'invalid_credentials', message: '管理员密码不对。' });
+    }
+    adminLoginState.count = 0;
+    adminLoginState.lockedUntil = 0;
+    const token = await createAdminSession();
+    res.json({ ok: true, admin_token: token });
+  })
+);
+
+app.post(
+  '/api/admin/logout',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const token = req.header('X-Admin-Key') || '';
+    await pool.query('DELETE FROM admin_sessions WHERE token_hash=$1', [hashAdminToken(token)]);
+    res.json({ ok: true });
+  })
+);
+
+app.get(
+  '/api/admin/stats',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const [u, m] = await Promise.all([
+      pool.query('SELECT count(*)::int AS n FROM users'),
+      pool.query('SELECT count(*)::int AS n FROM materials'),
+    ]);
+    let locked = 0;
+    const now = Date.now();
+    for (const e of loginFails.values()) {
+      if (e.lockedUntil && now < e.lockedUntil) locked += 1;
+    }
+    res.json({ users: u.rows[0].n, locked_users: locked, materials: m.rows[0].n });
+  })
+);
+
+// 用户列表：分页；绝不返回密码哈希、恢复码哈希、完整 user_key
+app.get(
+  '/api/admin/users',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), 200);
+    const offset = Math.max(Number.parseInt(req.query.offset, 10) || 0, 0);
+    const total = await pool.query('SELECT count(*)::int AS n FROM users');
+    // 计数分开查再合并：SELECT 列表里的相关子查询在 pg-mem 里解析不了外层别名。
+    // user_key 只在服务端内存里做合并键，返回的每行只挑白名单字段，绝不带出去。
+    const [rows, mCounts, pCounts, wCounts, sCounts] = await Promise.all([
+      pool.query(
+        `SELECT id, user_key, nickname, login_name, created_at,
+          (recovery_code_hash IS NOT NULL) AS has_recovery_code
+        FROM users ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2`,
+        [limit, offset]
+      ),
+      pool.query('SELECT user_key, count(*)::int AS n FROM materials GROUP BY user_key'),
+      pool.query('SELECT user_key, count(*)::int AS n FROM progress GROUP BY user_key'),
+      pool.query('SELECT user_key, count(*)::int AS n FROM wrong GROUP BY user_key'),
+      pool.query('SELECT owner_key AS user_key, count(*)::int AS n FROM share_codes WHERE revoked_at IS NULL GROUP BY owner_key'),
+    ]);
+    const countOf = (rows2, key) => {
+      const m = new Map(rows2.map((r2) => [r2.user_key, r2.n]));
+      return m.get(key) || 0;
+    };
+    const users = rows.rows.map((row) => {
+      const lock = lockStateForPhone(row.login_name);
+      return {
+        id: row.id,
+        nickname: row.nickname,
+        login_name: row.login_name || null,
+        created_at: row.created_at,
+        locked_until: lock.locked_until,
+        failed_attempts: lock.failed_attempts,
+        has_recovery_code: !!row.has_recovery_code,
+        counts: {
+          materials: countOf(mCounts.rows, row.user_key),
+          progress: countOf(pCounts.rows, row.user_key),
+          wrong: countOf(wCounts.rows, row.user_key),
+          shares: countOf(sCounts.rows, row.user_key),
+        },
+      };
+    });
+    res.json({ users, total: total.rows[0].n, limit, offset });
+  })
+);
+
+app.post(
+  '/api/admin/users/:id/unlock',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const user = await findUserByAdminId(req.params.id);
+    if (!user) return res.status(404).json({ error: 'user_not_found', message: '没有这个账号。' });
+    if (user.login_name) {
+      clearLoginFails(user.login_name);
+      recoverFails.delete(user.login_name);
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/users/:id/reset-password',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const user = await findUserByAdminId(req.params.id);
+    if (!user) return res.status(404).json({ error: 'user_not_found', message: '没有这个账号。' });
+    if (!user.login_name) {
+      return res.status(400).json({ error: 'no_phone', message: '这个账号没绑定手机号，没有登录密码可重设。' });
+    }
+    const next = typeof req.body.new_password === 'string' ? req.body.new_password : '';
+    if (next.length < 6 || next.length > 64) {
+      return res.status(400).json({ error: 'bad_password', message: '新密码至少 6 位，最多 64 位。' });
+    }
+    const hash = await bcrypt.hash(next, BCRYPT_COST);
+    await pool.query('UPDATE users SET password_hash=$1 WHERE user_key=$2', [hash, user.user_key]);
+    clearLoginFails(user.login_name);
+    recoverFails.delete(user.login_name);
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/users/:id/recovery-code',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const user = await findUserByAdminId(req.params.id);
+    if (!user) return res.status(404).json({ error: 'user_not_found', message: '没有这个账号。' });
+    const code = genRecoveryCode();
+    await pool.query('UPDATE users SET recovery_code_hash=$1 WHERE user_key=$2', [sha256hex(code), user.user_key]);
+    res.json({ ok: true, recovery_code: formatRecoveryCode(code) });
+  })
+);
+
+app.delete(
+  '/api/admin/users/:id',
+  needDb,
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const user = await findUserByAdminId(req.params.id);
+    if (!user) return res.status(404).json({ error: 'user_not_found', message: '没有这个账号。' });
+    const key = user.user_key;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM progress WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM attempts WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM wrong WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM materials WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM settings WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM share_codes WHERE owner_key=$1', [key]);
+      await client.query('DELETE FROM shared_subjects WHERE recipient_key=$1', [key]);
+      await client.query('DELETE FROM chaoxing_sessions WHERE user_key=$1', [key]);
+      await client.query('DELETE FROM users WHERE user_key=$1', [key]);
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+    if (user.login_name) {
+      clearLoginFails(user.login_name);
+      recoverFails.delete(user.login_name);
+    }
+    res.json({ ok: true });
   })
 );
 
@@ -1246,6 +1726,19 @@ async function wikiSearchRanked(query) {
     .map((h) => ({ title: h.title, score: scoreWikiTitle(h.title, query) }))
     .sort((a, b) => b.score - a.score);
 }
+// 维基消歧义页一律作废：正文含“可以指：”或消歧义标记的不是正文条目，
+// 而是同名人名/地名/作品的清单（如“马原可以指：马原（作家）……”）。
+// 命中消歧义页时不取它、继续试下一个命中——与科目相关的义项
+// （如马克思主义基本原理概论）通常就在后面的命中里；都没有就返回
+// null（判未找到），绝不把消歧义清单当成正文拼进小结。
+function isDisambiguationText(text, title) {
+  if (typeof title === 'string' && title.indexOf('消歧义') >= 0) return true;
+  const t = String(text || '');
+  if (t.indexOf('可以指') >= 0) return true;
+  if (/^(本页面|此条目|本条目).*消歧义/.test(t.trim())) return true;
+  if (t.indexOf('以下是消歧义') >= 0) return true;
+  return false;
+}
 // 维基路径：变体依次试，每组取打分最高的命中（≥阈值），正文过门槛才算搜到。
 async function wikiPickCandidate(subject) {
   for (const v of buildSubjectVariants(subject)) {
@@ -1253,7 +1746,9 @@ async function wikiPickCandidate(subject) {
     for (const hit of ranked.slice(0, 3)) {
       if (hit.score < WIKI_MIN_SCORE) break;
       const text = await wikiExtract(hit.title);
-      if (text && text.length >= 100 && textRelevanceGate(text, subject)) {
+      if (!text) continue;
+      if (isDisambiguationText(text, hit.title)) continue;
+      if (text.length >= 100 && textRelevanceGate(text, subject)) {
         return {
           title: hit.title,
           text,
@@ -2484,5 +2979,6 @@ module.exports = {
   buildSubjectVariants,
   scoreWikiTitle,
   textRelevanceGate,
+  isDisambiguationText,
   collectWebSubject,
 };
